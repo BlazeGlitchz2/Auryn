@@ -1162,27 +1162,52 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
               help="With --tests: they are the tests the changes since this commit need, as `tests-for "
                    "--json` reports it (`diffed_from`). When the coverage was recorded there, it is then "
                    "the coverage of HEAD.")
+@click.option("--save", "save_dir", default=None, metavar="DIR",
+              help="Save what the run recorded to DIR instead of ingesting it, the graph untouched: for "
+                   "one shard of a suite CI splits across jobs (a marker, files, a runner each). "
+                   "`--merge` ingests the shards.")
+@click.option("--merge", "merge_dirs", multiple=True, metavar="DIR",
+              help="Run nothing: ingest the recordings `--save` wrote, as one run that listed and ran "
+                   "every shard's tests (a test no shard lists is no longer listed). Repeatable; a DIR "
+                   "may also hold one folder per shard (downloaded artifacts). Shards run with --tests "
+                   "(and --since) update only those tests, as one --tests run does.")
 @_project_option
 @_conn_options
-def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, project, host, port, username,
-                     password, ssl) -> None:
+def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, save_dir, merge_dirs, project, host,
+                     port, username, password, ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
     `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces, Jest, Vitest, Maven, Gradle). Records which tests
     failed (they run again on every change until they pass) and marks every listed test.
 
     The graph remembers the commit its coverage is of: HEAD, after a whole-suite run (or a --tests
-    --since run) on a clean checkout. `tests-for` diffs from there."""
+    --since run) on a clean checkout. `tests-for` diffs from there.
+
+    In shards: each shard job runs `coverage collect --save DIR` (its own part of the suite, e.g.
+    PYTEST_ADDOPTS="-m slow"), then one job, on the same commit, runs `coverage collect --merge DIR
+    ...` with every shard's DIR."""
     import os
     from pathlib import Path
 
-    from auryn.core import test_collect, test_impact
+    from auryn.core import test_collect
 
+    if save_dir is not None and not save_dir.strip():  # `--save "$DIR"` with DIR unset: never ingest instead
+        raise click.UsageError("--save needs a folder")
+    if merge_dirs:
+        if dry_run or only or jobs or tests_from is not None or since or save_dir:
+            raise click.UsageError("--merge runs nothing: --dry-run, --runner, --jobs, --tests, --since and --save "
+                                   "go with the shards' --save runs")
+        _merge_recordings(path, merge_dirs, graph_name, project, host, port, username, password, ssl)
+        return
     if since and tests_from is None:
         raise click.UsageError("--since goes with --tests")
     root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
     # the checkout the run starts from: its files a run may write don't count, nor a commit made
     # while it runs (the coverage is of the commit it started at)
+    if save_dir and not dry_run:  # an earlier run's recording there: gone, so a run that fails leaves none
+        from auryn.core import recording
+
+        recording.discard(save_dir)
     clean, started_at = _clean(root), _commit(root, "HEAD")
 
     try:
@@ -1198,6 +1223,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
             tests = {line.strip() for line in fh if line.strip()}
         if not tests:
             click.echo("No tests to run: nothing to record.")
+            if save_dir and not dry_run:  # a shard that lists nothing: the merge then unmarks no test
+                _save_recording(save_dir, test_collect.Collected(), root, found, only, clean, started_at,
+                                subset=True, since=since, listed_any=False)
+                return
             if since and not dry_run:
                 _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
                 _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
@@ -1213,12 +1242,93 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     if res.errors:
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
+        if save_dir:  # saved with its errors: a merge names this shard's failure, not a missing file
+            _save_recording(save_dir, res, root, found, only, clean, started_at, subset=tests is not None,
+                            since=since, quiet=True)
+            raise click.ClickException("recording saved with its errors: a merge refuses it (wrong coverage is "
+                                       "worse than none)")
         raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
+    if save_dir:
+        _save_recording(save_dir, res, root, found, only, clean, started_at, subset=tests is not None, since=since)
+        return
     _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+    _ingest_collected(graph, root, project, res, unmark=not only, whole_runners=not only, subset=tests is not None,
+                      since=since, clean=clean, started_at=started_at)
+
+
+def _save_recording(dest, res, root, found, only, clean, started_at, subset, since, listed_any=True,
+                    quiet=False) -> None:
+    """`coverage collect --save`: the run's recording to DEST, for `--merge`."""
+    from auryn.core import recording
+
+    names = [r.name for r in found]
+    try:
+        where = recording.save(dest, recording.Saved(
+            collected=res, commit=started_at, clean=clean, subset=subset,
+            since=since and (_commit(root, since) or since),  # a commit, not a ref the merge may not have
+            runners=[n for n in names if not only or n in only], all_runners=names, listed_any=listed_any))
+    except OSError as e:
+        raise click.ClickException(f"couldn't save the recording to {dest}: {e}") from e
+    if not quiet:
+        click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
+                   f"saved to {where} (`coverage collect --merge` ingests it)")
+
+
+def _merge_recordings(path, dirs, graph_name, project, host, port, username, password, ssl) -> None:
+    """`coverage collect --merge`: several shards' saved recordings, ingested as one run."""
+    import os
+    from pathlib import Path
+
+    from auryn.core import recording
+
+    root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    try:
+        saved = [recording.load(p) for p in recording.find(list(dirs))]
+        commits = {s.commit for s in saved}
+        if len(commits) > 1:
+            raise ValueError("the shards ran on different commits (" + ", ".join(sorted(str(c) for c in commits))
+                             + "): merge shards of one commit")
+        head, (ran_at,) = _commit(root, "HEAD"), commits
+        if head and ran_at and head != ran_at:  # their lines are that commit's, not this graph's code
+            raise ValueError(f"the shards ran on {ran_at}, this checkout is at {head}: merge on the shards' commit")
+        since = {s.since for s in saved}
+        if len(since) > 1 or len({s.subset for s in saved}) > 1:
+            raise ValueError("the shards ran different selections (some with --tests or --since, some not)")
+        listing = [s for s in saved if s.listed_any]
+        res = recording.merge(listing, dirs=[s.where for s in listing]) if listing else None
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f"recordings not merged: {e}") from e
+    since, subset = since.pop(), saved[0].subset
+    # the shards' checkouts and this one: a graph synced from uncommitted changes is no commit's either
+    clean = all(s.clean for s in saved) and _clean(root)
+    started_at = commits.pop()
+    if res is None:  # every shard had no test to run
+        click.echo("No tests to run: nothing to record.")
+        if since:
+            _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+            _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
+        return
+    if res.failed:
+        shown = sorted(res.failed)[:20]
+        click.echo("failed: " + ", ".join(shown)
+                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
+    ran = {n for s in saved for n in s.runners}
+    whole_runners = {n for s in saved for n in s.all_runners} <= ran
+    _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+    click.echo(f"merging {len(saved)} recordings", err=True)
+    # a shard that listed nothing (no test to run) leaves the suite's list unknown: no test unmarked
+    _ingest_collected(graph, root, project, res, unmark=whole_runners and len(listing) == len(saved),
+                      whole_runners=whole_runners, subset=subset, since=since, clean=clean, started_at=started_at)
+
+
+def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, since, clean, started_at) -> None:
+    """Write a run's recording (`coverage collect`, or `--merge`'s of several) to the graph."""
+    from auryn.core import test_impact
+
     # --runner: the other runners' tests are missing from the list, not gone; and --tests or
     # --runner: the coverage is only part of the suite's
-    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
-    complete = not only and tests is None
+    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=unmark, project=project)
+    complete = whole_runners and not subset
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,
@@ -1227,7 +1337,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     whole = not rep.unresolved and not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
-    elif since and not only:
+    elif since and whole_runners:
         _advance_coverage_commit(graph, root, project, since=since, clean=clean and whole, head=started_at)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
