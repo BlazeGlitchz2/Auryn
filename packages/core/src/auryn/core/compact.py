@@ -801,7 +801,7 @@ def related(graph, result: dict, *, direction: str, default_edges: bool,
         head[-1] = f"no {noun} {'found' if result.get('hint') else 'in the graph'}"
     if result.get("hint"):
         head.append(result["hint"])
-    if calls_only and not default_edges and center.label not in gq.CALLABLE_LABELS:
+    if calls_only and not default_edges and center.label not in (*gq.CALLABLE_LABELS, "Project"):
         head.append("(its own calls only -- leave `edge_types` blank to add those of its methods/functions)")
     if result.get("truncated"):
         head.append(f"(walk stopped at limit={limit} nodes{' each way' if direction == 'both' else ''} "

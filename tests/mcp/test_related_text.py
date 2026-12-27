@@ -264,13 +264,30 @@ def test_a_header_with_a_forward_declaration_does_not_hold_the_class(falkordb_co
     assert "no callers in the graph" in _related(server, node_id="cpp://db/file/service.h")
 
 
-def test_a_node_that_holds_too_much_keeps_its_own_calls_and_says_so(falkordb_connection, graph, monkeypatch):
-    # A Project holds the whole repository. With its member list cut, `f1` calling `f4` would look like a
-    # call from outside.
+def test_a_header_answers_for_the_functions_it_declares(falkordb_connection, graph):
+    # api.h: `int parse(void);` and `struct ctx;`. api.c has the body, and a helper of its own.
     graph.query(
-        "CREATE (p:Project {id: 'ts://app', name: 'app'}), (m:Module {id: 'ts://app/module/a.ts', name: 'a.ts'}), "
-        "(p)-[:HAS_MODULE]->(m), (setup:Function {id: 'setup', name: 'setup'}), (m)-[:CALLS]->(setup), "
-        "(:Function {id: 'outside', name: 'outside'})-[:CALLS]->(m)"
+        "CREATE (h:File {id: 'c://app/file/api.h', name: 'api.h', path: 'api.h'}), "
+        "(c:File {id: 'c://app/file/api.c', name: 'api.c', path: 'api.c'}), "
+        "(parse:Function {id: 'c://app/func/parse', name: 'parse', file_path: 'api.c'}), "
+        "(h)-[:DECLARES]->(parse), (c)-[:DEFINES]->(parse), "
+        "(skip:Function {id: 'c://app/func/skip', name: 'skip', file_path: 'api.c'}), (c)-[:DEFINES]->(skip), "
+        "(s:Struct {id: 'c://app/struct/ctx', name: 'ctx'}), (h)-[:DECLARES]->(s), (c)-[:DEFINES]->(s), "
+        "(:Function {id: 'c://app/func/boot', name: 'boot'})-[:CALLS]->(parse), "
+        "(:Function {id: 'c://app/func/tick', name: 'tick'})-[:CALLS]->(skip)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    header = _related(server, node_id="c://app/file/api.h")
+    assert "boot [calls parse]" in header and "tick" not in header
+    body = _related(server, node_id="c://app/file/api.c")
+    assert "boot [calls parse]" in body and "tick [calls skip]" in body
+
+
+def test_a_node_that_holds_too_much_keeps_its_own_calls_and_says_so(falkordb_connection, graph, monkeypatch):
+    # With its member list cut, `f1` calling `f4` would look like a call from outside.
+    graph.query(
+        "CREATE (m:Module {id: 'ts://app/module/a.ts', name: 'a.ts'}), (setup:Function {id: 'setup', name: 'setup'}), "
+        "(m)-[:CALLS]->(setup), (:Function {id: 'outside', name: 'outside'})-[:CALLS]->(m)"
     )
     graph.query("MATCH (m:Module {id: 'ts://app/module/a.ts'}) UNWIND range(1, 4) AS i "
                 "CREATE (m)-[:HAS_FUNCTION]->(:Function {id: 'f' + toString(i), name: 'f' + toString(i)})")
@@ -278,16 +295,51 @@ def test_a_node_that_holds_too_much_keeps_its_own_calls_and_says_so(falkordb_con
                 "CREATE (a)-[:CALLS]->(b), (:Function {id: 'inner', name: 'inner'})-[:CALLS]->(a)")
     server = create_server(falkordb_connection, graph.name)
     says = "it holds more than 3 functions and types"
-    small = _related(server, node_id="ts://app")  # by size, not by label: a small project is answered
-    assert "inner [calls f1]" in small and "holds more than" not in small
+    whole = _related(server, node_id="ts://app/module/a.ts")
+    assert "inner [calls f1]" in whole and "outside" in whole and "holds more than" not in whole
 
     monkeypatch.setattr(gq, "_MAX_MEMBERS", 3)
-    project = _related(server, node_id="ts://app")
-    assert "no callers found" in project and says in project and "f1" not in project and "inner" not in project
-    module = _related(server, node_id="ts://app/module/a.ts")
-    assert "outside" in module and says in module and "inner" not in module
+    text = _related(server, node_id="ts://app/module/a.ts")
+    assert "outside" in text and says in text and "inner" not in text and "f1" not in text
     assert "setup" in _related(server, node_id="ts://app/module/a.ts", direction="out")
-    assert says in json.loads(_related(server, node_id="ts://app", format="json"))["hint"]
+    assert says in json.loads(_related(server, node_id="ts://app/module/a.ts", format="json"))["hint"]
+
+
+def test_only_what_is_in_the_file_counts_as_too_much(falkordb_connection, graph, monkeypatch):
+    # Ruby: a.rb opens `module Billing` first, so the module is DEFINED_IN it; b.rb adds most of its methods.
+    graph.query(
+        "CREATE (f:File {id: 'ruby://shop/file/a.rb', name: 'a.rb', path: 'a.rb'}), "
+        "(m:Module {id: 'ruby://shop/module/billing', name: 'Billing'}), (m)-[:DEFINED_IN]->(f), "
+        "(open:Method {id: 'ruby://shop/module/billing.func.open()', name: 'open', file_path: 'a.rb'}), "
+        "(m)-[:HAS_METHOD]->(open), (:Function {id: 'u1', name: 'opener'})-[:CALLS]->(open)"
+    )
+    graph.query("MATCH (m:Module {id: 'ruby://shop/module/billing'}) UNWIND range(1, 5) AS i "
+                "CREATE (m)-[:HAS_METHOD]->(:Method {id: 'ruby://shop/module/billing.func.b' + toString(i) + '()', "
+                "name: 'b' + toString(i), file_path: 'b.rb'})")
+    monkeypatch.setattr(gq, "_MAX_MEMBERS", 3)
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="ruby://shop/file/a.rb")
+    assert "opener [calls open]" in text and "holds more than" not in text
+    assert "holds more than 3" in _related(server, node_id="ruby://shop/module/billing")
+
+
+def test_a_project_is_not_answered_for_what_it_holds(falkordb_connection, graph):
+    # Python: a Project HAS its top-level modules, while its packages hang off HAS_PACKAGE. `worker` is code of
+    # the project itself, not a caller from outside.
+    graph.query(
+        "CREATE (p:Project {id: 'python://app', name: 'app'}), (m:Module {id: 'python://app/cli', name: 'cli'}), "
+        "(p)-[:HAS_MODULE]->(m), (main:Function {id: 'python://app/cli.main', name: 'main'}), "
+        "(m)-[:HAS_FUNCTION]->(main), (k:Package {id: 'python://app/jobs', name: 'jobs'}), (p)-[:HAS_PACKAGE]->(k), "
+        "(w:Function {id: 'python://app/jobs.worker', name: 'worker'}), (k)-[:HAS_FUNCTION]->(w), (w)-[:CALLS]->(main)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="python://app")
+    assert "no callers found" in text and "worker" not in text
+    assert "it is a whole project" in text and "ask for one of its modules, files or classes" in text
+    assert "it is a whole project" in json.loads(_related(server, node_id="python://app", format="json"))["hint"]
+    # a blank `edge_types` would add nothing here
+    assert "leave `edge_types` blank" not in _related(server, node_id="python://app", edge_types=["CALLS"])
+    assert "worker [calls main]" in _related(server, node_id="python://app/cli")
 
 
 def test_naming_calls_on_a_class_says_that_its_methods_are_left_out(falkordb_connection, graph):
