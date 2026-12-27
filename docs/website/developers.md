@@ -82,7 +82,7 @@ Behind the scenes the agent runs:
 auryn_status()            # the graph `auryn install` built; in a repo without one,
                           # index_repository(".") builds it once
 locate("chargeCard") → id
-related(node_id, direction="in")    # precise answer, with node ids + file paths
+related(node_id, direction="in")    # precise answer: each caller with its file and line
 ```
 
 The graph is stored centrally (in `~/.auryn`, **not** in your repo). Each repository gets its own

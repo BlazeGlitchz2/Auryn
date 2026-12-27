@@ -824,7 +824,7 @@ All notable changes to Auryn are documented here. The format is based on
   file's package and every file importing that package -- often hundreds of nodes, or an answer too
   big to read. A blank `edge_types` now means `["CALLS"]`; for a class, struct, interface, file or
   module it means its own calls and those of every method and function in it, at any depth (a module's
-  classes and their methods too), each tagged with the member it calls or is called by. A file answers
+  classes and nested modules too), each tagged with the member it calls or is called by. A file answers
   for what it defines, not for the rest of its package. The text lists every node up to `limit`, one
   line each under its file, direct callers and callees with their call line, and names the link types it
   did not follow (`other links here, not followed: IMPORTS 30 ...`). A walk that hits `limit` says so. Name the

@@ -27,7 +27,7 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
    `related` and `path_between` also take a name in place of an id; `get_entities` takes ids only
-   (from `locate(format="json")`, `search_code`, `related` or `path_between`).
+   (from `search_code`, `path_between`, or `locate` / `related` with `format="json"`).
 2. **EXPLORE from an id.**
    - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
      node. `direction="in"` = nodes pointing AT it (callers over `CALLS`, subtypes over
