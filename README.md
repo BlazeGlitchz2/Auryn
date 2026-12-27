@@ -24,7 +24,7 @@ Your agent asks the graph and answers with file and line, instead of reading its
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square)](https://discord.com/invite/TJ4SaPTptf)
 
 <sub>WORKS WITH</sub><br>
-**Claude Code** &nbsp;·&nbsp; **Codex** &nbsp;·&nbsp; **Cursor** &nbsp;·&nbsp; **Windsurf** &nbsp;·&nbsp; **GitHub Copilot** &nbsp;·&nbsp; **VS Code Copilot Chat** &nbsp;·&nbsp; **Gemini CLI** &nbsp;·&nbsp; **Antigravity** &nbsp;·&nbsp; **Aider** &nbsp;·&nbsp; any agent that reads AGENTS.md or connects over MCP
+**Claude Code** &nbsp;·&nbsp; **Codex** &nbsp;·&nbsp; **Cursor** &nbsp;·&nbsp; **Windsurf** &nbsp;·&nbsp; **GitHub Copilot** &nbsp;·&nbsp; **VS Code Copilot Chat** &nbsp;·&nbsp; **Gemini CLI** &nbsp;·&nbsp; **Antigravity** &nbsp;·&nbsp; any agent that reads AGENTS.md or connects over MCP
 
 Open source, built by [FalkorDB](https://www.falkordb.com/). Runs on your machine: no account, no API key, [no telemetry](#your-code-stays-yours).
 
