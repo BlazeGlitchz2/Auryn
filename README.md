@@ -78,7 +78,7 @@ No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/g
 
 <br>
 
-- **Upgrade:** `uv tool upgrade falkordb-auryn`. With a uv older than 0.12.14, run `auryn install` again afterwards, to add the local database back.
+- **Upgrade:** `uv tool upgrade falkordb-auryn`. With uv older than 0.12.14, run `auryn install` again to add the local database back.
 - **Offline setup:** include the database in the first command: `uv tool install --python 3.12 "falkordb-auryn[embedded]"`.
 - **Fewer plugins, or drivers for live databases:** see [Choose your plugins](#choose-your-plugins).
 - **From a clone:** `uv sync`, then `uv run auryn quickstart`.
@@ -126,16 +126,16 @@ The tools return file and line, so you can check the answer. Each repo gets its 
 
 <br>
 
-**Claude Code.** You need [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, but no `pip install`. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers. Then, in Claude Code:
+**Claude Code.** You need [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, but no `pip install`. On native Windows, an Intel Mac or an older Linux, use `auryn install --backend remote` instead. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or two servers load. Then, in Claude Code:
 
 ```text
 /plugin marketplace add FalkorDB/Auryn
 /plugin install auryn@auryn
 ```
 
-The plugin reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another one. See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
+The plugin reads the same settings as `auryn install` (by default, a local database). See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
-**Google Antigravity.** Run `agy plugin install ./antigravity-plugin` from an Auryn checkout. After Marketplace approval, it will also be in **Customizations > Marketplace**. If `auryn install` already registered the MCP server, first remove its `"auryn"` entry from `~/.gemini/config/mcp_config.json`, or both copies load. See [its README](antigravity-plugin/README.md).
+**Google Antigravity.** Run `agy plugin install ./antigravity-plugin` from an Auryn checkout. After Marketplace approval, it is also in **Customizations > Marketplace**. If `auryn install` already registered the MCP server, first remove its `"auryn"` entry from `~/.gemini/config/mcp_config.json`, or both copies load. See [its README](antigravity-plugin/README.md).
 
 </details>
 
@@ -231,7 +231,7 @@ flowchart LR
     Y([You]) -- plain-language question --> A[Your coding agent]
     A -- MCP tools --> M[Auryn]
     M -- read-only queries --> F[(FalkorDB codegraph)]
-    R[[Your repo<br/>18 languages + SQL]] -- build, then update on every commit --> F
+    R[[Your repo<br/>18 languages + SQL]] -- build, then update --> F
 ```
 
 1. **Parse.** Auryn reads every file and builds a graph of functions, types, tables and endpoints, and the links between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
@@ -244,11 +244,11 @@ Open the same graph yourself with `auryn view`.
 
 | Question | grep | Auryn |
 |---|---|---|
-| Who calls this? | every text match, no callers of callers | the callers and their callers, as many steps as you ask for |
+| Who calls this? | every text match, no callers of callers | the callers and their callers, up to 10 steps away |
 | What breaks if I change it? | you read and hope | what depends on it, with file and line |
 | Does this endpoint touch that table? | unanswerable | one query, which shows the path |
 | How does a request get from the UI to the database? | open files one by one | one path, across languages |
-| Is the answer current? | yes, it reads the files each time | yes, every commit updates the graph |
+| Is the answer current? | yes, it reads the files each time | updated after each commit, by default |
 
 One query traces a change across languages. Changing `OrderController.Submit` (C#):
 
