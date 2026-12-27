@@ -122,20 +122,38 @@ Once the index is done, open your agent in this repo (if it is already open, clo
 The tools return file and line, so you can check the answer. Each repo gets its own graph.
 
 <details>
-<summary><b>Install as a plugin instead (Claude Code, Antigravity)</b></summary>
+<summary><b>Install as a plugin instead (Claude Code, Codex, GitHub Copilot, VS Code, Cursor, Antigravity)</b></summary>
 
 <br>
 
-**Claude Code.** You need [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, but no `pip install`. On native Windows, an Intel Mac or an older Linux, use `auryn install --backend remote` instead. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or two servers load. Then, in Claude Code:
+Every plugin needs [uv](https://docs.astral.sh/uv/). If you already ran `auryn install`, first remove what it added to that agent, or two servers load. The plugin's README says how.
+
+**Claude Code.** You also need an installed Python 3.12, but no `pip install`. On native Windows, an Intel Mac or an older Linux, use `auryn install --backend remote` instead. In Claude Code:
 
 ```text
 /plugin marketplace add FalkorDB/Auryn
 /plugin install auryn@auryn
 ```
 
-The plugin reads the same settings as `auryn install` (by default, a local database). See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
+The plugin reads the same settings as `auryn install` (by default, a local database). See [its README](claude-plugin/README.md) for what it runs and downloads, and [what to remove](claude-plugin/README.md#your-auryn-settings).
 
-**Google Antigravity.** Run `agy plugin install ./antigravity-plugin` from an Auryn checkout. After Marketplace approval, it is also in **Customizations > Marketplace**. If `auryn install` already registered the MCP server, first remove its `"auryn"` entry from `~/.gemini/config/mcp_config.json`, or both copies load. See [its README](antigravity-plugin/README.md).
+**Codex.** In a terminal ([README](codex-plugin/README.md)):
+
+```bash
+codex plugin marketplace add FalkorDB/Auryn
+codex plugin add auryn@auryn
+```
+
+**GitHub Copilot and VS Code.** In a terminal, with the Copilot CLI ([README](copilot-plugin/README.md), also for VS Code without the CLI):
+
+```bash
+copilot plugin marketplace add FalkorDB/Auryn
+copilot plugin install auryn@auryn
+```
+
+**Cursor (Grok Build).** The steps are in [the plugin's README](cursor-plugin/README.md).
+
+**Google Antigravity.** Run `agy plugin install ./antigravity-plugin` from an Auryn checkout. After Marketplace approval, it is also in **Customizations > Marketplace**. What to remove after `auryn install` is the `"auryn"` entry in `~/.gemini/config/mcp_config.json`. See [its README](antigravity-plugin/README.md).
 
 </details>
 
