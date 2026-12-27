@@ -264,6 +264,32 @@ def test_a_header_with_a_forward_declaration_does_not_hold_the_class(falkordb_co
     assert "no callers in the graph" in _related(server, node_id="cpp://db/file/service.h")
 
 
+def test_a_node_that_holds_too_much_keeps_its_own_calls_and_says_so(falkordb_connection, graph, monkeypatch):
+    # A Project holds the whole repository. With its member list cut, `f1` calling `f4` would look like a
+    # call from outside.
+    graph.query(
+        "CREATE (p:Project {id: 'ts://app', name: 'app'}), (m:Module {id: 'ts://app/module/a.ts', name: 'a.ts'}), "
+        "(p)-[:HAS_MODULE]->(m), (setup:Function {id: 'setup', name: 'setup'}), (m)-[:CALLS]->(setup), "
+        "(:Function {id: 'outside', name: 'outside'})-[:CALLS]->(m)"
+    )
+    graph.query("MATCH (m:Module {id: 'ts://app/module/a.ts'}) UNWIND range(1, 4) AS i "
+                "CREATE (m)-[:HAS_FUNCTION]->(:Function {id: 'f' + toString(i), name: 'f' + toString(i)})")
+    graph.query("MATCH (a:Function {id: 'f1'}), (b:Function {id: 'f4'}) "
+                "CREATE (a)-[:CALLS]->(b), (:Function {id: 'inner', name: 'inner'})-[:CALLS]->(a)")
+    server = create_server(falkordb_connection, graph.name)
+    says = "it holds more than 3 functions and types"
+    small = _related(server, node_id="ts://app")  # by size, not by label: a small project is answered
+    assert "inner [calls f1]" in small and "holds more than" not in small
+
+    monkeypatch.setattr(gq, "_MAX_MEMBERS", 3)
+    project = _related(server, node_id="ts://app")
+    assert "no callers found" in project and says in project and "f1" not in project and "inner" not in project
+    module = _related(server, node_id="ts://app/module/a.ts")
+    assert "outside" in module and says in module and "inner" not in module
+    assert "setup" in _related(server, node_id="ts://app/module/a.ts", direction="out")
+    assert says in json.loads(_related(server, node_id="ts://app", format="json"))["hint"]
+
+
 def test_naming_calls_on_a_class_says_that_its_methods_are_left_out(falkordb_connection, graph):
     graph.query(
         "CREATE (k:Class {id: 'K', name: 'K'}), (a:Method {id: 'K.a', name: 'a'}), (k)-[:HAS_METHOD]->(a), "

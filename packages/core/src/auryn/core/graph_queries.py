@@ -1342,6 +1342,10 @@ _FILE_HOLDS = (
 _HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
                   "WHERE NOT ()-[:DEFINES|DECLARES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
                   "RETURN DISTINCT m.id, m.name, labels(m), coalesce(m.file_path, m.file)")
+# The most members one answer is made of. A Project holds the whole repository: walking from all of it is slow,
+# and a server that caps a reply (RESULTSET_SIZE, 10,000 by default) would cut the list without a word, so calls
+# from the members it left out would look like calls from outside. Well below that cap, a cut always shows.
+_MAX_MEMBERS = 5_000
 # Neither linked to its File nor carrying its path: nothing in the graph says which file it is in.
 _KOTLIN_FILE_HINT = ("this file's top-level functions are not linked to it in the graph -- ask for one by name, "
                      "or for their package")
@@ -1354,7 +1358,7 @@ def _is_callable(labels: Sequence[str]) -> bool:
     return not set(labels).isdisjoint(CALLABLE_LABELS)
 
 
-def _callables_at(graph: Graph, file_id: str, path: str) -> list[tuple]:
+def _callables_at(graph: Graph, read: Callable[..., list[tuple]], file_id: str, path: str) -> list[tuple]:
     """The functions and methods that carry `path` as their own file: the only thing that ties a Ruby or Swift
     function, or a method of a class reopened or extended in this file, to the File `file_id`. Only those of the
     file's own project: two projects of a graph may each have a `lib/util.rb`."""
@@ -1365,39 +1369,45 @@ def _callables_at(graph: Graph, file_id: str, path: str) -> list[tuple]:
     theirs = tuple(f"{pid}{sep}" for (pid,) in others for sep in "/.")
     rows: list[tuple] = []
     for label in ("Function", "Method"):  # by label: `file_path` has no index
-        rows += [tuple(r) for r in graph.ro_query(
-            f"MATCH (m:{label}) WHERE m.file_path = $path OR m.file = $path RETURN m.id, m.name, labels(m)",
-            {"path": path}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        rows += read(f"MATCH (m:{label}) WHERE m.file_path = $path OR m.file = $path RETURN m.id, m.name, labels(m)",
+                     path=path)
     ours = (f"{project}/", f"{project}.")
     return [r for r in rows if str(r[0]).startswith(ours) and not str(r[0]).startswith(theirs)]
 
 
-def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]]:
+def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]] | None:
     """(callables, types) that `center` (a class, struct, interface, file, module, package...) holds, at any
-    depth, as {id: name}. A type counts because it can be called itself: a Python call to a class without
-    an `__init__` of its own is a CALLS edge to the class. A file holds what it defines, never what
-    another file of its package does."""
-    params = {"id": center["id"]}
-    rows = [tuple(r) for r in graph.ro_query(_HELD, params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    depth, as {id: name}, or None when there are more than `_MAX_MEMBERS`. A type counts because it can be
+    called itself: a Python call to a class without an `__init__` of its own is a CALLS edge to the class. A
+    file holds what it defines, never what another file of its package does."""
+    cut = False
+
+    def read(query: str, **params) -> list[tuple]:
+        nonlocal cut
+        rows = [tuple(r) for r in graph.ro_query(f"{query} LIMIT $cap", {**params, "cap": _MAX_MEMBERS + 1},
+                                                 timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        cut = cut or len(rows) > _MAX_MEMBERS
+        return rows
+
+    rows = read(_HELD, id=center["id"])
     if center.get("label") == "File":
         for query in _FILE_HOLDS:
-            rows += [tuple(r) for r in graph.ro_query(query, params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
-        path = graph.ro_query("MATCH (f:Entity {id: $id}) RETURN f.path", params,
+            rows += read(query, id=center["id"])
+        path = graph.ro_query("MATCH (f:Entity {id: $id}) RETURN f.path", {"id": center["id"]},
                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set[0][0]
         # a language links its callables to the File or gives them its path: no scan where the links are there
         if path and not any(_is_callable(labels) for _mid, _name, labels in rows):
-            rows += _callables_at(graph, center["id"], path)
+            rows += _callables_at(graph, read, center["id"], path)
         types = sorted({mid for mid, _name, labels in rows if not _is_callable(labels)})
         for i in range(0, len(types), _DISPATCH_CHUNK):
-            rows += [(mid, name, labels) for mid, name, labels, its_file in graph.ro_query(
-                _HELD_BY_TYPES, {"ids": types[i:i + _DISPATCH_CHUNK]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-                     if its_file in (None, path)]
+            rows += [(mid, name, labels) for mid, name, labels, its_file in read(
+                _HELD_BY_TYPES, ids=types[i:i + _DISPATCH_CHUNK]) if its_file in (None, path)]
     callables: dict[str, str] = {}
     held_types: dict[str, str] = {}
     for mid, name, labels in rows:
         if mid != center["id"]:
             (callables if _is_callable(labels) else held_types)[str(mid)] = str(name or mid)
-    return callables, held_types
+    return None if cut or len(callables) + len(held_types) > _MAX_MEMBERS else (callables, held_types)
 
 
 def _calls_of_all(graph: Graph, roots: dict[str, str], direction: str, max_depth: int, limit: int,
@@ -1470,11 +1480,17 @@ def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, 
     together with those of everything it holds. `result` is `related`'s calls-only answer for the node;
     returns it with `related` widened to the callers (or callees) of its members, each record naming in
     `members` the ones it reaches ("in") or is reached from ("out"), and {id: is it callable} of the node
-    and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is."""
+    and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is; one
+    that holds more than `_MAX_MEMBERS` keeps its own calls, with a `hint` that says so."""
     center = result["center"]
     if center.get("label") == "File" and str(center["id"]).startswith("kotlin://"):
         result = {**result, "hint": result.get("hint") or _KOTLIN_FILE_HINT}
-    callables, types = _members(graph, center)
+    members = _members(graph, center)
+    if members is None:
+        too_many = (f"it holds more than {_MAX_MEMBERS:,} functions and types, so only its own calls are here -- "
+                    "ask for one of its modules, files or classes")
+        return ({**result, "hint": "; ".join(filter(None, (result.get("hint"), too_many)))}, {center["id"]: False})
+    callables, types = members
     if not callables and not types:
         return result, {center["id"]: False}
     roots = {center["id"]: str(center.get("name") or center["id"]), **types, **callables}
