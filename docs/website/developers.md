@@ -143,7 +143,7 @@ tool goes through `GRAPH.RO_QUERY`, so it's structurally incapable of mutating t
 | `index_repository(path=".")` | **(write)** Build the graph for a local directory |
 | `locate(name, kind?)` | Find a node by name, exact name first → its id (every other tool takes the id) |
 | `search_code(query)` | Find a node by meaning (semantic) when you don't know the name |
-| `related(node_id, direction, edge_types?, max_depth?)` | The **set** of connected nodes — callers/callees, sub/supertypes, change-impact; `edge_types` blank = any edge, `max_depth` for transitive |
+| `related(node_id, direction, edge_types?, max_depth?)` | The **set** of connected nodes — callers/callees, sub/supertypes, change-impact; `edge_types` blank = calls, `max_depth` for transitive |
 | `path_between(from_id, to_id, edge_types?)` | How two specific nodes connect — does X reach Y, and how |
 | `get_entities(ids, fields?)` | Full records (or chosen attributes) for a list of ids — the hydrate step |
 | `get_schema` | Labels, relationship types, counts |

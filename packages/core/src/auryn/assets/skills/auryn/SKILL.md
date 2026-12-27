@@ -32,9 +32,9 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
    - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
      node. `direction="in"` = nodes pointing AT it (callers over `CALLS`, subtypes over
      `EXTENDS`/`IMPLEMENTS`, what-breaks-if-it-changes); `direction="out"` = nodes it points at
-     (callees, supertypes). `edge_types` blank = calls (for a class or file: the calls of its
-     methods/functions); name others to follow them, e.g. `["EXTENDS","IMPLEMENTS"]` or `["IMPORTS"]`. Raise
-     `max_depth` for transitive (e.g. all subtypes). One call, not many hops; the answer lists every
+     (callees, supertypes). `edge_types` blank = calls (for a class or file: its own calls and those
+     of its methods/functions); name others to follow them, e.g. `["EXTENDS","IMPLEMENTS"]` or `["IMPORTS"]`.
+     Raise `max_depth` for transitive (e.g. all subtypes). One call, not many hops; the answer lists every
      node, one line each with its file and line (direct callers with their call line), and names
      the links it did not follow; `format="json"` gives ids to hydrate with `get_entities`.
    - **`path_between(from_id, to_id)`** — how two specific nodes connect (does X reach Y, and how;
