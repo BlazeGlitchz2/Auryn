@@ -1,14 +1,16 @@
-"""Claude Code SessionStart hook: tell a new session that this repo has a code graph.
+"""Claude Code SessionStart hook: tell a new session that this repo has a code graph, or how to build it.
 
 `auryn install` registers `python -m auryn hook session-start` as a user-level SessionStart hook
 in ~/.claude/settings.json. Claude Code runs it at the start of every session and adds whatever
 it prints to the session's context. It prints a short note naming the `locate`/`related`/
-`get_entities` tools ONLY when the session's repository has a graph; otherwise it prints nothing.
+`get_entities` tools ONLY when the session's repository has a graph. In a repository of code that has
+none it asks the agent to build it, on the first question the graph would answer (ADR 0001: the agent
+ingests a repo itself; see build_note). Anywhere else it prints nothing.
 
 Why a hook rather than ~/AGENTS.md: Claude Code reads ~/AGENTS.md only in repos without their own
 CLAUDE.md, so in most real repos the guidance never arrived (0% adoption in the UX benchmark),
-while in un-indexed repos it arrived for nothing. The hook fires everywhere and speaks only where
-there is a graph.
+while in un-indexed repos it told the agent to query a graph that wasn't there. The hook fires
+everywhere and says what is true of the repo.
 
 The repo is resolved by git: the worktree's top level, then the main checkout (the parent of the
 git *common* dir), so a linked worktree finds the graph its main checkout was indexed into. A
@@ -36,14 +38,17 @@ HOOK_EVENT = "SessionStart"
 HOOK_ARGS = ("hook", "session-start")
 
 
-def _git(cwd: Path, *args: str) -> str | None:
+def _git(cwd: Path, *args: str, errors: str = "strict") -> str | None:
+    """What git prints, None for nothing or an error. `errors` is for text that isn't UTF-8 (see bytes.decode).
+    Only git's own line end is cut off: a folder's name can end in a space, and without it the path is
+    another folder's."""
     try:
         out = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=3,
+            ["git", *args], cwd=cwd, capture_output=True, text=True, errors=errors, timeout=3,
         )
     except Exception:
         return None
-    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+    return out.stdout.removesuffix("\n") if out.returncode == 0 and out.stdout.strip() else None
 
 
 def repo_roots(cwd: Path) -> list[Path]:
@@ -76,6 +81,36 @@ def _registrations() -> dict[Path, object]:
         except Exception:
             continue
     return by_dir
+
+
+def work_tree(cwd: Path) -> Path | None:
+    """The folder to index for someone working in `cwd`: the top of its git work tree, or None outside
+    one. Never the home directory: with dotfiles kept in git there, every folder below it that has no
+    repository of its own counts as part of that one."""
+    top = _git(cwd, "rev-parse", "--show-toplevel")
+    if not top:
+        return None
+    root = Path(top).resolve()
+    return None if root == Path.home().resolve() else root
+
+
+def _has_code_to_index(cwd: Path) -> bool:
+    """Whether to ask a session in `cwd` to build its repo's graph, given that none is registered for it
+    (registered_graph). Not where there is no code (no work tree, or no tracked file in a programming
+    language: documents, or infrastructure files alone), nor where a graph was chosen another way:
+    AURYN_GRAPH names one, or a folder of this work tree is registered, so only that part was indexed. A
+    linked worktree or another repo inside this one is a work tree of its own, and says nothing of it."""
+    from auryn.core.plugins import PLUGIN_PACKAGES
+    from auryn.core.project import pinned_graph
+
+    root = work_tree(cwd)
+    if root is None or pinned_graph():
+        return False
+    if any(root in folder.parents and work_tree(folder) == root for folder in _registrations()):
+        return False
+    # one old file name that isn't UTF-8 must not hide the others
+    tracked = (_git(root, "ls-files", "-z", errors="surrogateescape") or "").split("\0")
+    return any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked)
 
 
 def _shared_graph_below(cwd: Path, by_dir: dict) -> tuple[str, list[Path]] | None:
@@ -201,21 +236,47 @@ def _ask_note(agent: str) -> str:
     )
 
 
-def note(root: Path, agent: str | None = None) -> str:
+def note(agent: str | None = None) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tools, a
-    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex, Copilot and Cursor have their own."""
+    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex, Copilot and Cursor
+    have their own. Like theirs it leaves out the folder's name (see _ask_note)."""
     if agent in ASK_AGENTS:
         return _ask_note(agent)
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
-        f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
+        f"[auryn] This repository has an Auryn code graph. Before your first Grep, Glob or source-file "
         f"read for ANY codebase question (editing included), find the node with mcp__auryn__locate "
         f"(or mcp__auryn__search_code), then explore from its id with mcp__auryn__related "
         f"(callers/callees, sub/supertypes, change-impact; direction in/out, max_depth for transitive); "
         f"hydrate ids with mcp__auryn__get_entities. Load first: ToolSearch select:{tools}. Cite the "
         f"file:line they give; read files only for lines they don't show. Put this rule in every "
         f"subagent prompt that explores code."
+    )
+
+
+def build_note(agent: str | None = None) -> str:
+    """The rule in a repo with no graph: build it, but only for a question it would answer, since a build
+    takes time and can run the project's own build tools. It asks for the top folder, since a session may
+    be in a subfolder, and doesn't say its path: whoever made the repo chose the folder's name, and the
+    model would read it as part of the rule. Codex, Copilot and Cursor get their own tool for the answer
+    (see _ask_note). Codex also ends a tool call after a time limit (`tool_timeout_sec`), which a first build
+    of a large repo can pass."""
+    tool = ASK_AGENTS.get(agent, "mcp__auryn__")
+    if agent in ASK_AGENTS:
+        then = (f"answer with one {tool}ask call in plain words. {_LOAD_STEP.get(agent, '')}If the build runs into "
+                "your time limit for a tool call, ask the user to run `auryn ingest dir .` in the repository, and work as usual.")
+    else:
+        tools = ("mcp__auryn__index_repository,mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,"
+                 "mcp__auryn__get_entities")
+        then = f"answer with mcp__auryn__locate and mcp__auryn__related. Load first: ToolSearch select:{tools}."
+    return (
+        "[auryn] This repository has no Auryn code graph yet. For a question about how its code fits together "
+        f"(who calls X, what breaks if X changes), build it before your first search: tell the user in one "
+        f"sentence, then call {tool}index_repository with `path` set to the top folder of this git work tree "
+        f"(seconds; minutes in a large repo). Then {then} Don't build it for other tasks, or in a repo the "
+        "user doesn't trust: a build can run the project's own build tools. If the user says no or it fails, "
+        "work as usual."
     )
 
 
@@ -243,13 +304,16 @@ def meant_for_claude(data: dict, agent: str | None) -> bool:
 
 
 def session_start(stdin_text: str = "", agent: str | None = None) -> str:
-    """The text to print for a SessionStart event ('' when the repo has no graph). Never raises."""
+    """The text to print for a SessionStart event: `note` in a repo with a graph, `build_note` in one that
+    could have one, else ''. Never raises."""
     try:
         data = parse_event(stdin_text)
         if meant_for_claude(data, agent):
             return ""
-        found = registered_graph(event_cwd(data))
-        return note(found[0], agent) if found else ""
+        cwd = event_cwd(data)
+        if registered_graph(cwd):
+            return note(agent)
+        return build_note(agent) if _has_code_to_index(cwd) else ""
     except Exception:
         return ""
 
