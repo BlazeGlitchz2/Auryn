@@ -296,7 +296,9 @@ def _alias_placeholder(writer: GraphWriter, caller: str, target: str, label: str
                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
         MERGE (c)-[e2:CALLS]->(ph)
           ON CREATE SET e2 = e
-        SET e2.resolution = 'external', e2.lines = $lines, e2._via_alias = NULL,
+        SET e2.resolution = CASE WHEN e.resolution = 'reference' AND e2.resolution = 'reference'
+                                 THEN 'reference' ELSE 'external' END,
+            e2.lines = $lines, e2._via_alias = NULL,
             e2._alias_lines = NULL, e2._alias_pkgs = NULL, e2._alias_exact = NULL
         """,
         {"c": caller, "t": target, "lk": alias, "name": alias.rsplit("::", 1)[-1], "qname": qname,
@@ -393,6 +395,9 @@ def _revalidate_alias_edges(writer: GraphWriter, real_linkages, present) -> None
                             e2._alias_lines = CASE WHEN $via IS NULL THEN NULL ELSE $al END,
                             e2._alias_pkgs = CASE WHEN $via IS NULL THEN NULL ELSE $pk END
               ON MATCH SET e2.lines = [x IN coalesce(e2.lines, []) WHERE NOT x IN $al] + $al,
+                           e2.resolution = CASE WHEN e2.resolution = 'reference'
+                                                     AND coalesce(e.resolution, '') <> 'reference'
+                                                THEN 'resolved' ELSE e2.resolution END,
                            e2._alias_exact = CASE WHEN $via IS NULL THEN e2._alias_exact ELSE true END,
                            e2._via_alias = coalesce($via, e2._via_alias),
                            e2._alias_lines = CASE WHEN $via IS NULL THEN e2._alias_lines ELSE $al END,
@@ -702,6 +707,15 @@ def in_projects(var: str, param: str) -> str:
     return f"any(q IN ${param} WHERE {var}.id = q OR {tails})"
 
 
+# A demoted edge (`e` repointed onto the placeholder as `e2`) becomes 'external' -- except a
+# function handed on as a value (`resolution: reference`), which stays a reference so a later
+# absorb doesn't promote it to a real call. Merging onto an existing edge mirrors `_absorb`: a real
+# call on either side wins.
+_DEMOTED_RESOLUTION = "CASE WHEN e.resolution = 'reference' THEN 'reference' ELSE 'external' END"
+_MERGED_DEMOTED_RESOLUTION = ("CASE WHEN e2.resolution = 'reference' AND coalesce(e.resolution, '') <> 'reference' "
+                              "THEN 'external' ELSE e2.resolution END")
+
+
 def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()) -> None:
     """Reverse of `_absorb`, run BEFORE a project's subgraph is deleted (`forget`, ADR 0003/0004):
     preserve references from *other* repos into this one. For each externally-visible node in this
@@ -737,21 +751,89 @@ def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()
                           ON CREATE SET ph.name = real.name, ph.linkage_key = real.linkage_key,
                                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
                         MERGE (c)-[e2:{rel}]->(ph)
-                          ON CREATE SET e2 = e, e2.resolution = 'external'
+                          ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
+                          ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
                         DELETE e
                         """,
                         {"lo": lo, "hi": hi, "exacts": exacts, "rngs": rngs, "nested": list(nested)},
                     )
 
 
-def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str, child_sep: str = ".") -> str | None:
-    """Per-node reverse of `_absorb`, for the incremental delete path (ADR 0005). A linkable node
-    about to be deleted that still has inbound reference edges from *outside* this project is
+def _outside(proj_prefix: str, child_sep: str, nested: tuple[str, ...]) -> tuple[str, dict]:
+    """(Cypher test, its parameters): the caller `c` isn't this project's. Most languages key every entity
+    under `<proj>/…`, so the `[lo, hi)` range suffices. Rust (and any future crate-root-collapse layout)
+    hangs crate-root items directly off the Project node -- `rust://p.fn.x` -- where the char after the
+    project id is the child separator `.` (0x2E), which sorts *below* `/` (0x2F) and so falls OUTSIDE
+    `[lo, hi)`. Such an intra-crate caller would be misclassified as cross-repo and its removed callee
+    spuriously demoted to an `extern://` placeholder a full recompute never has. `STARTS WITH
+    proj+child_sep` catches those; it's a no-op for `/`-only layouts (nothing keys at `<proj>.`) and can't
+    match a sibling project (`rust://p2` does not start with `rust://p.`). `nested` is the other projects
+    whose ids continue this one's (GraphWriter._nested_projects): theirs are outside all the same."""
+    test = "NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep)"
+    params: dict = {"proj": proj_prefix, "lo": proj_prefix + "/", "hi": proj_prefix + "/" + chr(0xFFFF),
+                    "projsep": proj_prefix + child_sep}
+    if nested:
+        return f"({test} OR {in_projects('c', 'nested')})", {**params, "nested": list(nested)}
+    return test, params
+
+
+def referenced_from_outside(writer: GraphWriter, proj_prefix: str, label: str, node_ids: list[str],
+                            child_sep: str = ".", nested: tuple[str, ...] = ()) -> set[str]:
+    """Those of `node_ids` (one `label`) that demote_node would keep a placeholder for: they have a linkage
+    key and an inbound reference edge from another project (its test, over a whole list at once)."""
+    outside, scope = _outside(proj_prefix, child_sep, nested)
+    return {str(nid) for (nid,) in ro_rows_chunked(
+        writer,
+        f"MATCH (n:{label}) WHERE n.id IN $ids AND n.linkage_key IS NOT NULL WITH n MATCH (n)<-[e]-(c) "
+        f"WHERE type(e) IN $rels AND {outside} RETURN DISTINCT n.id",
+        {"ids": list(node_ids), "rels": list(_REF_RELS), **scope}, "ids")}
+
+
+# The label a language gives the placeholder of ANY callable another project defines, where the
+# definition's own may differ (a Swift free function is a Function, a call to one a Method placeholder).
+_CALL_PLACEHOLDER_LABEL = {"kotlin": "Method", "swift": "Method", "ruby": "Function"}
+
+
+def release_linkages(writer: GraphWriter, proj_prefix: str, nodes, child_sep: str = ".") -> list[str]:
+    """For stored `nodes` about to be rewritten: let go of each `linkage_key` the new version no longer
+    has -- the symbol stopped being public, or its module was renamed. Other projects' references
+    through the old key go back to its `extern://` placeholder (demote_node, which needs the stored
+    key, so this runs BEFORE the write), and a key with no successor is cleared: the write is a
+    `SET n += props`, which leaves a property the new version omits in place, so the symbol would stay
+    linkable for good. The stored `_fingerprint` goes with it, so that a sync that dies between the two
+    writes rewrites the node next time, whichever version it finds.
+
+    Returns the demoted keys for `reconcile_linkages`: another project may define the symbol. A resync
+    in which no key changed costs one id-seeking read."""
+    rows = [[n.key["id"], n.properties.get("linkage_key"), n.label] for n in nodes
+            if n.label in LINKABLE_LABELS and n.properties.get("resolved") is not False]  # a placeholder IS its key
+    if not rows:
+        return []
+    stale = ro_rows_chunked(
+        writer, f"UNWIND $rows AS row MATCH (n:{SHARED_NODE_LABEL} {{id: row[0]}}) "
+        "WHERE n.linkage_key IS NOT NULL AND (row[1] IS NULL OR n.linkage_key <> row[1]) "
+        "RETURN n.id, row[1] IS NULL, row[2]", {"rows": rows}, "rows")
+    if not stale:
+        return []
+    nested = writer._nested_projects(proj_prefix)
+    demoted = [lk for nid, _, label in stale
+               if (lk := demote_node(writer, proj_prefix, label, nid, child_sep, nested))]
+    write_chunked(writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
+                  "SET n.linkage_key = NULL, n._fingerprint = NULL",
+                  {"ids": [nid for nid, dropped, _ in stale if dropped]}, "ids")
+    return demoted
+
+
+def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str, child_sep: str = ".",
+                nested: tuple[str, ...] = ()) -> str | None:
+    """Per-node reverse of `_absorb`, for the incremental delete path (ADR 0005) and for a node that
+    loses its key (release_linkages). A linkable node about to be deleted that still has inbound reference edges from *outside* this project is
     re-materialized as its `extern://` placeholder, and only those cross-repo edges are repointed
     onto it (intra-project edges die with the node -- their sources are in the emit set and
     re-resolve). Returns the placeholder's linkage key if one was materialized (so the caller can
     feed it to `reconcile_linkages` -- a *third* repo may define the same symbol, in which case the
-    consumer must re-point onto that real definition, not the placeholder), else None.
+    consumer must re-point onto that real definition, not the placeholder), else None. `nested` is
+    the other projects whose ids continue `proj_prefix` (`Acme.Core.Tests` next to `Acme.Core`).
 
     FalkorDB removes ALL of a node's edges when the node is deleted (no DETACH/plain distinction),
     so this MUST run BEFORE the node is deleted or the cross-repo edge is lost."""
@@ -767,23 +849,17 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
     # ingestors don't set on callables (Go) -- keeps a demoted placeholder byte-identical to a
     # from-scratch one across languages.
     qname = linkage_key.split("/", 3)[-1] if linkage_key.startswith("extern://") else name
-    lo, hi = proj_prefix + "/", proj_prefix + "/" + chr(0xFFFF)
-    # Intra-project test for the caller `c`. Most languages key every entity under `<proj>/…`, so the
-    # `[lo, hi)` range suffices. Rust (and any future crate-root-collapse layout) hangs crate-root
-    # items directly off the Project node -- `rust://p.fn.x` -- where the char after the project id is
-    # the child separator `.` (0x2E), which sorts *below* `/` (0x2F) and so falls OUTSIDE `[lo, hi)`.
-    # Such an intra-crate caller would be misclassified as cross-repo and its removed callee spuriously
-    # demoted to an `extern://` placeholder a full recompute never has. `STARTS WITH proj+child_sep`
-    # catches those; it's a no-op for `/`-only layouts (nothing keys at `<proj>.`) and can't match a
-    # sibling project (`rust://p2` does not start with `rust://p.`). Same class of fix as Go's demote.
-    projsep = proj_prefix + child_sep
+    ph_label = label
+    if label in ("Function", "Method"):
+        ph_label = _CALL_PLACEHOLDER_LABEL.get(linkage_key.removeprefix("extern://").split("/", 1)[0], label)
+    outside, scope = _outside(proj_prefix, child_sep, nested)
     # Seed on the id-bound node's index then expand INBOUND to the caller `c`: the two-stage
     # `MATCH (n {id}) WITH n MATCH (n)<-[e]-(c)` form plans as Node By Index Scan(n) + Conditional
     # Traverse (verified via GRAPH.EXPLAIN); a single combined pattern all-node-scans the unlabeled c.
     ext = writer.ro_query(
         f"MATCH (n:{label} {{id: $id}}) WITH n MATCH (n)<-[e]-(c) WHERE type(e) IN $rels "
-        "AND NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep) RETURN count(e)",
-        {"id": node_id, "rels": list(_REF_RELS), "proj": proj_prefix, "lo": lo, "hi": hi, "projsep": projsep},
+        f"AND {outside} RETURN count(e)",
+        {"id": node_id, "rels": list(_REF_RELS), **scope},
     ).result_set
     if not ext or not ext[0][0]:
         return None  # only intra-project (emit-set) callers -> they re-resolve; plain delete is fine
@@ -792,15 +868,16 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
             f"""
             MATCH (real:{label} {{id: $id}}) WITH real
             MATCH (real)<-[e:{rel}]-(c)
-            WHERE NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep)
-            MERGE (ph:{label} {{id: $lk}})
+            WHERE {outside}
+            MERGE (ph:{ph_label} {{id: $lk}})
               ON CREATE SET ph.name = $name, ph.qualified_name = $qname, ph.linkage_key = $lk,
                             ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
-            MERGE (c)-[e2:{rel}]->(ph) ON CREATE SET e2 = e, e2.resolution = 'external'
+            MERGE (c)-[e2:{rel}]->(ph)
+              ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
+              ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
             DELETE e
             """,
-            {"id": node_id, "lk": linkage_key, "name": name, "qname": qname, "proj": proj_prefix,
-             "lo": lo, "hi": hi, "projsep": projsep},
+            {"id": node_id, "lk": linkage_key, "name": name, "qname": qname, **scope},
         )
     return linkage_key
 
@@ -833,7 +910,9 @@ def _absorb(writer: GraphWriter, absorbable_id: str, canonical_id: str, pass_tok
             MATCH (c)-[e:{rel}]->(p:{SHARED_NODE_LABEL} {{id: $src}})
             MATCH (r:{SHARED_NODE_LABEL} {{id: $canon}})
             MERGE (c)-[e2:{rel}]->(r)
-              ON CREATE SET e2 = e, e2.resolution = 'resolved',
+              ON CREATE SET e2 = e,
+                            e2.resolution = CASE WHEN e.resolution = 'reference' THEN 'reference'
+                                                 ELSE 'resolved' END,
                             e2._via_alias = $via, e2._alias_pkgs = $pkgs,
                             e2._alias_lines = CASE WHEN $via IS NULL THEN NULL ELSE e.lines END,
                             e2._lines_pass = CASE WHEN e.lines IS NULL THEN NULL ELSE $pass END
@@ -861,7 +940,9 @@ def _absorb(writer: GraphWriter, absorbable_id: str, canonical_id: str, pass_tok
                   ELSE e2._alias_exact END,
                 e2._via_alias = coalesce($via, e2._via_alias),
                 e2._alias_pkgs = CASE WHEN $via IS NULL THEN e2._alias_pkgs ELSE $pkgs END,
-                e2._lines_pass = CASE WHEN e.lines IS NULL THEN e2._lines_pass ELSE $pass END
+                e2._lines_pass = CASE WHEN e.lines IS NULL THEN e2._lines_pass ELSE $pass END,
+                e2.resolution = CASE WHEN e2.resolution = 'reference' AND coalesce(e.resolution, '') <> 'reference'
+                                     THEN 'resolved' ELSE e2.resolution END
             DELETE e
             """,
             {"src": absorbable_id, "canon": canonical_id, "pass": pass_token, "via": via_alias,

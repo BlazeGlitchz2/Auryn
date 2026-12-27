@@ -15,6 +15,9 @@ dependencies = [
     # errors reach the agent as ToolError (mcp/server.py), which mcp passes through.
     "mcp>=2.2",
     "tomli-w>=1.0",  # write ~/.auryn/config.toml (install manifest); reads use stdlib tomllib
+    # `coverage collect --save/--merge` (#1232): a shard's coverage is a coverage.py data file, and
+    # shards combine with coverage.py's own API. Imported lazily, only there
+    "coverage>=7.4",
 ]
 
 [project.optional-dependencies]
@@ -50,6 +53,7 @@ swift = ["auryn-swift==0.1.0"]
 julia = ["auryn-julia==0.1.0"]
 lean = ["auryn-lean==0.1.0"]                   # Lean 4 (deep pass needs elan/lake)
 bash = ["auryn-bash==0.1.0"]
+tcl = ["auryn-tcl==0.1.0"]
 # database schemas
 sql = ["auryn-sql==0.1.0"]                     # relational-DB schemas (SQLAlchemy; SQLite works out of the box)
 sql-all = ["auryn-sql[all]==0.1.0"]            # + postgres/mysql/oracle DBAPI drivers
@@ -87,6 +91,7 @@ all = [
     "auryn-julia==0.1.0",
     "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
+    "auryn-tcl==0.1.0",
     "auryn-sql[all]==0.1.0",
     "auryn-oracle[live]==0.1.0",
     "auryn-http==0.1.0",

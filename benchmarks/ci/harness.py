@@ -168,9 +168,9 @@ class _DbMeter:
                 "db_write_queries": self.write_queries, "db_write_items": self.write_items}
 
 
-# Properties that differ between two identical runs: timestamps, and Auryn's internal `_`-prefixed
-# bookkeeping (a `_fingerprint` hashes the absolute source path).
-_VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime)$")
+# Properties that differ between two identical runs: timestamps, measured test times (`test_secs`),
+# and Auryn's internal `_`-prefixed bookkeeping (a `_fingerprint` hashes the absolute source path).
+_VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime|_secs)$")
 
 
 def _graph_hash(graph, roots: tuple[str, ...]) -> str:
@@ -362,6 +362,9 @@ def main() -> None:
     results: dict[str, dict] = {}
     ids: list[str] = []
     to_run = [measured] if (measured and restore) else list(STAGES)
+    last = os.environ.get("BENCH_LAST_STAGE")  # run.py --stages: nothing after the last stage it measures
+    if last in to_run:
+        to_run = to_run[:to_run.index(last) + 1]
     if not tia.present:  # a corpus without test-impact projects (an older one; a test's)
         if os.environ.get("BENCH_REQUIRE_TIA"):  # run.py, on the PR's side: they must run
             raise SystemExit(f"{corpus_src}: no test-impact projects (tia/): the TIA stages can't be skipped here")
