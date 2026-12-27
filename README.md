@@ -63,13 +63,13 @@ uv tool install --python 3.12 falkordb-auryn
 auryn install
 ```
 
-No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). pip works too: `pip install falkordb-auryn`.
+No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). With Python 3.12 or newer, pip works too: `pip install falkordb-auryn`.
 
 `auryn` not found? Run `~/.local/bin/auryn install` this once. To fix it for good, run `uv tool update-shell` and open a new terminal.
 
 **What you need**
 
-- **Python 3.12 or newer.** uv brings it. For pip, check yours first: Ubuntu 22.04 has 3.10.
+- **Python 3.12 or newer.** uv brings it. (Ubuntu 22.04 comes with 3.10.)
 - **An Apple-silicon Mac, or Linux with glibc 2.34 or newer** (Ubuntu 22.04+, Debian 12+, RHEL 9+), for the local database. `auryn install` or the first `auryn quickstart` downloads it.
 - **On native Windows, an Intel Mac or an older Linux,** use a FalkorDB server instead: `auryn install --backend remote`.
 
@@ -96,7 +96,7 @@ No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/g
 
 Then it adds the `auryn` MCP server to every agent it finds, and builds this repo's graph. It waits up to a minute for that; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
-Claude Code, Codex, GitHub Copilot and Cursor also get a skill, which tells the agent when to use the graph, and two hooks, which remind it when a session starts and at its first text search for a symbol.
+Claude Code, Codex, GitHub Copilot and Cursor also get a skill, which tells the agent when to use the graph, and two hooks, which remind it when a session starts and at its first text search for a function or class.
 
 Aider can't use Auryn's tools, because it has no built-in MCP support. It gets a file with advice instead. To use that file, start Aider with `aider --read ~/CONVENTIONS.md`.
 
@@ -148,14 +148,14 @@ The plugin reads the same settings as `auryn install`, so it uses a local Falkor
 |---|---|---|
 | `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
 | `index_repository` | **write** | Build or update the graph of a local folder. |
-| `locate` | read | Find a symbol (a function, a class, …) by name, exact matches first; `kind` filters, in upper or lower case. Then pass the name to `related` or `path_between`. When the name is not unique, `locate` prints an `id` to pass instead. |
+| `locate` | read | Find a symbol (a function, a class, …) by name, exact matches first; `kind` narrows it to one type, such as `Class` (upper or lower case). Then pass the name to `related` or `path_between`. When the name is not unique, `locate` prints an `id` to pass instead. |
 | `search_code` | read | Find code by what it does, when you don't know its name. On by default: the search index builds in the background. |
 | `related` | read | Everything linked to one symbol: its callers and what it calls (`CALLS`), its parent and child types (`EXTENDS`/`IMPLEMENTS`), what a change reaches. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for how many steps. |
 | `path_between` | read | How two symbols connect: does X reach Y, and how. |
 | `get_entities` | read | The full record of each `id` you pass, source code included, or only the fields you name. |
 | `get_schema` / `run_cypher` | read | The graph's node and link types, and your own **read-only** Cypher queries. |
 
-`AURYN_MCP_TOOLS=all` adds `ask` (questions in plain words), `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between graphs), `impact_of_diff` (what a diff reaches) and `reachable_cves` (known holes in dependencies that your code can reach).
+`AURYN_MCP_TOOLS=all` adds `ask` (questions in plain words), `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between graphs), `impact_of_diff` (what a diff reaches) and `reachable_cves` (known vulnerabilities your code can reach).
 
 </details>
 
@@ -167,7 +167,7 @@ The viewer shows a graph in your browser. It needs no agent, and the sample open
 auryn quickstart
 ```
 
-This starts a local database for you, builds the graph of a small payments app that ships with Auryn, and opens the viewer at <http://127.0.0.1:8080>.
+This starts a local database, builds the graph of a small payments app that ships with Auryn, and opens the viewer at <http://127.0.0.1:8080>.
 
 For your own project, add its path:
 
@@ -175,7 +175,7 @@ For your own project, add its path:
 auryn quickstart path/to/your/repo
 ```
 
-Pick any two symbols, and the viewer shows the path between them, step by step:
+Pick two symbols, and the viewer shows the path between them, step by step:
 
 ![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-viewer-path.png)
 
@@ -211,7 +211,7 @@ For the diff question, run [`auryn impact --base … --head …`](docs/cli.md#im
 
 ## Results
 
-Claude Code on hard questions about Django, with and without Auryn. One of them: how many functions does a change to `get_resolver` affect, directly or through others?
+Claude Code on hard questions about Django's code, with and without Auryn. One of them: how many functions does a change to `get_resolver` affect, directly or through others?
 
 | | Without Auryn | With Auryn | Change |
 |---|---|---|---|
@@ -236,7 +236,7 @@ flowchart LR
 
 1. **Parse.** Auryn reads every file and builds a graph of functions, types, tables and endpoints, and the links between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
 2. **Store.** The graph lives in [FalkorDB](https://www.falkordb.com/), a graph database, on your machine or a server you run.
-3. **Query.** Your agent asks the graph over MCP and gets file and line with each answer.
+3. **Query.** Your agent asks the graph over MCP and gets answers with file and line.
 
 Open the same graph yourself with `auryn view`.
 
@@ -260,7 +260,7 @@ flowchart LR
     D -- WRITES --> E[("ORDER_LINES<br/>Oracle table")]
 ```
 
-On the left: the two callers that the change can break. On the right: everything the method itself reaches.
+On the left: the two callers that the change can break. On the right: everything the method reaches.
 
 ## Under the hood
 
