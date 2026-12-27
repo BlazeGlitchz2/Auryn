@@ -196,6 +196,35 @@ def test_a_file_answers_for_the_functions_that_carry_its_path(falkordb_connectio
     assert {n for n in ("runner", "shipper", "adder", "payer", "wiper") if n in text} == {"runner", "shipper", "payer"}
 
 
+@pytest.mark.parametrize("project", ["ruby://shop", "swift://shop", "csharp://shop/api"])
+def test_a_linked_function_does_not_hide_those_that_only_carry_the_path(falkordb_connection, graph, project):
+    # These readers link no function to its File today. Should one start to, the others must still be found.
+    graph.query(
+        "CREATE (f:File {id: $p + '/file/a.src', name: 'a.src', path: 'a.src'}), "
+        "(tied:Method {id: $p + '/class/cart.func.tied()', name: 'tied', file_path: 'a.src'}), "
+        "(tied)-[:DEFINED_IN]->(f), (loose:Method {id: $p + '/class/cart.func.loose()', name: 'loose', "
+        "file_path: 'a.src'}), (:Function {id: 'u1', name: 'puller'})-[:CALLS]->(tied), "
+        "(:Function {id: 'u2', name: 'pusher'})-[:CALLS]->(loose)", {"p": project}
+    )
+    text = _related(create_server(falkordb_connection, graph.name), node_id=f"{project}/file/a.src")
+    assert "puller [calls tied]" in text and "pusher [calls loose]" in text
+
+
+@pytest.mark.parametrize("project, searched", [
+    ("ruby://shop", True), ("swift://shop", True), ("csharp://shop/api", True),
+    ("go://shop", False), ("java://shop", False), ("kotlin://shop", False), ("docker://shop", False),
+])
+def test_functions_are_searched_by_path_only_where_a_path_is_all_they_have(graph, project, searched):
+    # The search reads every Function and Method of the graph. The File here holds one type and no function.
+    file_id = f"{project}/file/a.src"
+    graph.query("CREATE (f:File {id: $id, name: 'a.src', path: 'a.src'}), "
+                "(:Interface {id: 'i', name: 'Store'})-[:DEFINED_IN]->(f)", {"id": file_id})
+    counting = _Counting(graph)
+    result = {"center": {"id": file_id, "label": "File", "name": "a.src"}, "related": [], "truncated": False}
+    gq.member_calls(counting, result, direction="in", max_depth=1, limit=10)
+    assert any("m.file_path = $path OR" in query for query in counting.texts) is searched
+
+
 def test_a_julia_file_answers_for_the_functions_its_methods_belong_to(falkordb_connection, graph):
     graph.query(
         "CREATE (f:File {id: 'julia://geo/file/area.jl', name: 'area.jl', path: 'area.jl'}), "
@@ -221,6 +250,28 @@ def test_a_kotlin_file_says_its_functions_are_not_linked_to_it(falkordb_connecti
     assert "no callers found" in text and "in the graph -- ask for one by name, or for their package" in text
     assert "no callers in the graph" not in text
     assert "not linked" not in _related(server, node_id="kotlin://shop/package/shop")
+
+
+def test_a_kotlin_file_whose_functions_are_linked_says_nothing_about_them(falkordb_connection, graph):
+    # A graph whose reader links a top-level `fun` to its File. Cart.kt holds a class and no such function.
+    graph.query(
+        "CREATE (f:File {id: 'kotlin://shop/file/Util.kt', name: 'Util.kt', path: 'Util.kt'}), "
+        "(m:File {id: 'kotlin://shop/file/Main.kt', name: 'Main.kt', path: 'Main.kt'}), "
+        "(c:File {id: 'kotlin://shop/file/Cart.kt', name: 'Cart.kt', path: 'Cart.kt'}), "
+        "(t:Function {id: 'kotlin://shop/package/shop.fn.tax()', name: 'tax'}), (t)-[:DEFINED_IN]->(f), "
+        "(b:Function {id: 'kotlin://shop/package/shop.fn.boot()', name: 'boot'}), (b)-[:DEFINED_IN]->(m), "
+        "(b)-[:CALLS]->(t), (:Class {id: 'kotlin://shop/package/shop/class/cart', name: 'Cart'})-[:DEFINED_IN]->(c)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    util = _related(server, node_id="kotlin://shop/file/Util.kt")
+    assert "boot [calls tax]" in util and "not linked" not in util
+    cart = _related(server, node_id="kotlin://shop/file/Cart.kt")
+    assert "no callers in the graph" in cart and "not linked" not in cart
+
+    # one function without a File: it may be Cart.kt's, but the functions of Util.kt are still known
+    graph.query("CREATE (:Function {id: 'kotlin://shop/package/shop.fn.old()', name: 'old'})")
+    assert "not linked" in _related(server, node_id="kotlin://shop/file/Cart.kt")
+    assert "not linked" not in _related(server, node_id="kotlin://shop/file/Util.kt")
 
 
 @pytest.mark.parametrize("link", ["HAS_MODULE", "HAS_SUBMODULE"])  # Ruby; Rust and Julia
@@ -477,10 +528,11 @@ def test_a_node_further_away_is_not_said_to_call_the_member(falkordb_connection,
 
 class _Counting:
     def __init__(self, graph):
-        self._graph, self.queries = graph, 0
+        self._graph, self.queries, self.texts = graph, 0, []
 
     def ro_query(self, *args, **kwargs):
         self.queries += 1
+        self.texts.append(args[0])
         return self._graph.ro_query(*args, **kwargs)
 
 

@@ -1349,7 +1349,10 @@ _HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..
 # a word, so calls from the members it left out would look like calls from outside. Well below that cap, a cut
 # always shows.
 _MAX_MEMBERS = 5_000
-# Neither linked to its File nor carrying its path: nothing in the graph says which file it is in.
+# Languages where only a path ties some functions or methods to their File. The other readers link what they give a
+# path to its File as well (C, Lean, a SCIP import) or store no path, so a search by path would find nothing more.
+_TIED_BY_PATH = ("ruby://", "swift://", "csharp://")
+# A top-level Kotlin function neither linked to its File nor carrying its path: nothing says which file it is in.
 _KOTLIN_FILE_HINT = ("this file's top-level functions are not linked to it in the graph -- ask for one by name, "
                      "or for their package")
 # One row per DISTINCT callee, with the callers among $ids: `_CALLERS_OF` the other way round.
@@ -1363,8 +1366,8 @@ def _is_callable(labels: Sequence[str]) -> bool:
 
 def _callables_at(graph: Graph, read: Callable[..., list[tuple]], file_id: str, path: str) -> list[tuple]:
     """The functions and methods that carry `path` as their own file: the only thing that ties a Ruby or Swift
-    function, or a method of a class reopened or extended in this file, to the File `file_id`. Only those of the
-    file's own project: two projects of a graph may each have a `lib/util.rb`."""
+    function, or a method of a class reopened, extended or continued (C# `partial`) in this file, to the File
+    `file_id`. Only those of the file's own project: two projects of a graph may each have a `lib/util.rb`."""
     project = file_id.split("/file/", 1)[0]
     # a longer project id that starts the same (`csharp://shop/api` and `csharp://shop/api.tests`)
     others = graph.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $project AND p.id <> $project RETURN p.id",
@@ -1376,6 +1379,20 @@ def _callables_at(graph: Graph, read: Callable[..., list[tuple]], file_id: str, 
                      path=path)
     ours = (f"{project}/", f"{project}.")
     return [r for r in rows if str(r[0]).startswith(ours) and not str(r[0]).startswith(theirs)]
+
+
+def _kotlin_functions_unlinked(graph: Graph, file_id: str) -> bool:
+    """Whether the Kotlin File `file_id` may hold top-level functions the graph doesn't show in it: none is linked
+    to it, and its project has some that are linked to no file. Without those there is nothing to miss, as in a
+    file with only classes."""
+    def one(query: str, **params) -> bool:
+        return bool(graph.ro_query(f"{query} RETURN x.id LIMIT 1", params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set)
+
+    if one("MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(x:Function)", id=file_id):
+        return False
+    project = file_id.split("/file/", 1)[0]
+    return one("MATCH (x:Function) WHERE (x.id STARTS WITH $below OR x.id STARTS WITH $top) "
+               "AND NOT (x)-[:DEFINED_IN]->()", below=f"{project}/", top=f"{project}.")
 
 
 def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]] | None:
@@ -1398,8 +1415,7 @@ def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]
             rows += read(query, id=center["id"])
         path = graph.ro_query("MATCH (f:Entity {id: $id}) RETURN f.path", {"id": center["id"]},
                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set[0][0]
-        # a language links its callables to the File or gives them its path: no scan where the links are there
-        if path and not any(_is_callable(labels) for _mid, _name, labels in rows):
+        if path and str(center["id"]).startswith(_TIED_BY_PATH):
             rows += _callables_at(graph, read, center["id"], path)
         types = sorted({mid for mid, _name, labels in rows if not _is_callable(labels)})
         for i in range(0, len(types), _DISPATCH_CHUNK):
@@ -1486,7 +1502,8 @@ def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, 
     that holds more than `_MAX_MEMBERS` keeps its own calls, with a `hint` that says so, and so does a Project:
     its packages are not among what it holds here, so calls from them would look like calls from outside."""
     center = result["center"]
-    if center.get("label") == "File" and str(center["id"]).startswith("kotlin://"):
+    if (center.get("label") == "File" and str(center["id"]).startswith("kotlin://")
+            and _kotlin_functions_unlinked(graph, str(center["id"]))):
         result = {**result, "hint": result.get("hint") or _KOTLIN_FILE_HINT}
     is_project = center.get("label") == "Project"
     members = None if is_project else _members(graph, center)
