@@ -49,6 +49,8 @@ def _repo(path: Path) -> Path:
 def _run_hook(stdin: str, env_home: Path, cwd: Path | None = None) -> subprocess.CompletedProcess:
     env = {"AURYN_HOME": str(env_home), "PATH": "/usr/bin:/bin", "HOME": str(env_home)}
     env.update({k: os.environ[k] for k in _OS_ESSENTIAL_ENV if k in os.environ})
+    if os.name == "nt":  # git isn't in /usr/bin there, and the home folder is USERPROFILE
+        env.update(PATH=os.environ["PATH"], USERPROFILE=str(env_home))
     return subprocess.run(
         [sys.executable, "-m", "auryn", "hook", "session-start"],
         input=stdin, capture_output=True, text=True, env=env, cwd=cwd, timeout=30,
