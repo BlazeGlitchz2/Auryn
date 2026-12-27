@@ -2395,6 +2395,12 @@ public static class Calc
     {
         return a - b;
     }
+
+    [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
+    public static int Twice(int a)
+    {
+        return a * 2;
+    }
 }
 """,
     "Tests/Tests.csproj": """\
@@ -2422,6 +2428,9 @@ public class AddTest
 {
     [Fact]
     public void Adds() => Assert.Equal(3, Calc.Add(1, 2));
+
+    [Fact]
+    public void Doubles() => Assert.Equal(4, Calc.Twice(2));
 
     [Theory]
     [InlineData(1)]
@@ -2485,15 +2494,71 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
+    assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
     assert res.failed == [t + "Outer::Inner"]
     # one filtered out here, one skipped, one with a skipped case
     assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
+    assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
     assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5
+
+
+def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
+    from auryn.core import dotnet_tools
+    a, b, c = tmp_path / "x" / "Lib.dll", tmp_path / "y" / "Lib.dll", tmp_path / "y" / "Other.dll"
+    for f, data in ((a, b"lib"), (b, b"lib"), (c, b"other")):
+        f.parent.mkdir(exist_ok=True)
+        f.write_bytes(data)
+        f.with_suffix(".pdb").write_bytes(data + b".pdb")
+    calls = []
+
+    def fake(cmd, **kw):  # dotnet-coverage instrument <file>: rewrites it and its symbols in place
+        calls.append(cmd)
+        for f in (cmd[-1], cmd[-1][:-4] + ".pdb"):
+            shutil.copyfile(f, f + ".orig")  # as the real tool leaves them
+            with open(f, "ab") as fh:
+                fh.write(b"+probes")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(dotnet_tools.subprocess, "run", fake)
+    backups = tmp_path / "bk"
+    backups.mkdir()
+    dotnet_tools.instrument("dotnet-coverage", [str(a), str(b), str(c)], str(backups), {})
+    assert [cmd[-1] for cmd in calls] == [str(a), str(c)]  # b is a's copy: copied, not rewritten
+    assert a.read_bytes() == b.read_bytes() == b"lib+probes" and c.read_bytes() == b"other+probes"
+    assert b.with_suffix(".pdb").read_bytes() == b"lib.pdb+probes"  # the symbols match the copy
+    dotnet_tools.restore(str(backups))
+    assert (a.read_bytes(), b.read_bytes(), c.read_bytes()) == (b"lib", b"lib", b"other")
+    assert [f.with_suffix(".pdb").read_bytes() for f in (a, b, c)] == [b"lib.pdb", b"lib.pdb", b"other.pdb"]
+    assert not list(tmp_path.rglob("*.orig"))
+
+
+def test_dotnet_instrumenting_refuses_assemblies_an_interrupted_recording_left(tmp_path):
+    from auryn.core import dotnet_tools
+    dll = tmp_path / "Lib.dll"
+    dll.write_bytes(b"instrumented")
+    (tmp_path / "Lib.dll.orig").write_bytes(b"lib")
+    with pytest.raises(ValueError, match="interrupted recording"):
+        dotnet_tools.instrument("dotnet-coverage", [str(dll)], str(tmp_path), {})
+    assert (tmp_path / "Lib.dll.orig").read_bytes() == b"lib"
+
+
+def test_dotnet_coverage_tool_on_path_wins(tmp_path, monkeypatch):
+    from auryn.core import dotnet_tools
+    exe = tmp_path / ("dotnet-coverage" + (".exe" if os.name == "nt" else ""))
+    exe.write_text("")
+    exe.chmod(0o755)
+    same = lambda a, b: os.path.normcase(a) == os.path.normcase(b)  # noqa: E731  (Windows: `.EXE`)
+    assert same(dotnet_tools.coverage_tool("dotnet", {"PATH": str(tmp_path)}), str(exe))
+    monkeypatch.chdir(tmp_path.parent)
+    rel = tmp_path.name  # a relative PATH entry: still absolute, for other working folders
+    assert same(dotnet_tools.coverage_tool("dotnet", {"PATH": rel}), os.path.abspath(os.path.join(rel, exe.name)))
+
+
 def test_a_resource_copy_of_a_class_does_not_compete_with_its_source(tmp_path):
     """Kafka's test plugins keep copies of real classes as resources: the class the build compiled
     is the real source's."""
