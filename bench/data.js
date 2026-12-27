@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798388286952,
+  "lastUpdate": 1798389560988,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -79859,6 +79859,380 @@ window.BENCHMARK_DATA = {
           {
             "name": "TIA: tests-for per change — Wall time (not gated)",
             "value": 19.6443,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "avi.avni@gmail.com",
+            "name": "Avi Avni",
+            "username": "AviAvni"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "96aee59d59aa086518d67d323f551c7cddf7cff7",
+          "message": "fix(java, kotlin): more calls reach the right overload, and deep Kotlin hierarchies don't stall (#1290)",
+          "timestamp": "2026-12-27T18:33:52+02:00",
+          "tree_id": "66fbf79342ee7bb2740d7a74fa0a5835dd2f0838",
+          "url": "https://github.com/FalkorDB/Auryn/commit/96aee59d59aa086518d67d323f551c7cddf7cff7"
+        },
+        "date": 1798389558529,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 162,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16397,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 979,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2587169599,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3877533,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.2022,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 341260793,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3137982,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.2496,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 282,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 52035,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 7088376599,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 26390060,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.5208,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 110031,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 224,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 50061,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 541738142,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4114564,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4107,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 200,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 29459,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 76,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1891664698,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3653577,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.8296,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 27,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 800193913,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 198452,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0529,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 1008016194,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.1701,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: coverage collect — DB read queries",
+            "value": 2795,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — DB records read",
+            "value": 2854053,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: coverage collect — DB items written",
+            "value": 25176,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: coverage collect — DB write queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — CPU instructions",
+            "value": 4685783056,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Python peak memory",
+            "value": 13846505,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: coverage collect — Test-runner CPU instructions",
+            "value": 116090991014,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Tests run",
+            "value": 195,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: coverage collect — Wall time (not gated)",
+            "value": 36.3342,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB read queries",
+            "value": 235,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB records read",
+            "value": 16747,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB items written",
+            "value": 77232,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB write queries",
+            "value": 383,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — CPU instructions",
+            "value": 10060341115,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: ingest at a commit — Python peak memory",
+            "value": 25543661,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: ingest at a commit — Wall time (not gated)",
+            "value": 5.4091,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: tests-for per change — DB read queries",
+            "value": 2835,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — DB records read",
+            "value": 769515,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: tests-for per change — DB items written",
+            "value": 12097,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: tests-for per change — DB write queries",
+            "value": 868,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — CPU instructions",
+            "value": 21309917846,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: tests-for per change — Python peak memory",
+            "value": 50586091,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: tests-for per change — Failing tests not selected",
+            "value": 0,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Tests selected",
+            "value": 427,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Wall time (not gated)",
+            "value": 15.1075,
             "unit": "s"
           }
         ]
