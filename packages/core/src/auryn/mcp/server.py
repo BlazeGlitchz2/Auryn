@@ -620,7 +620,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         format: str | None = None,
         graph: str | None = None,
     ) -> Any:
-        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it (for calls, this includes calls made through an interface/base method it implements, tagged "via interface"); "out" = callees / what it points at. `edge_types` blank = CALLS (for a class, struct, interface, file or module: the calls of its methods/functions); name others to follow them, e.g. ["EXTENDS","IMPLEMENTS"] for the type hierarchy, ["IMPORTS"], ["REFERENCES"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct ones with their call line, tests tagged, and the links not followed; `format="json"` gives ids."""
+        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it (for calls, this includes calls made through an interface/base method it implements, tagged "via interface"); "out" = callees / what it points at. `edge_types` blank = CALLS (for a class, struct, interface, file or module: its own calls and those of its methods/functions); name others to follow them, e.g. ["EXTENDS","IMPLEMENTS"] for the type hierarchy, ["IMPORTS"], ["REFERENCES"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct ones with their call line, tests tagged, and the links not followed; `format="json"` gives ids."""
         g, gname = _read_graph(graph)
         deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
@@ -630,11 +630,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         result = gq.related(g, node_id, direction, edge_types or list(compact.RELATED_DEFAULT_EDGES), max_depth, limit)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
+        own = None
         if default_edges and result["center"].get("label") not in gq.CALLABLE_LABELS:
-            result = compact.member_calls(g, result, direction=direction, max_depth=max_depth, limit=limit)
+            result, own = gq.member_calls(g, result, direction=direction, max_depth=max_depth, limit=limit)
         if _check_format(format):
             return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
-        return _text(g, deepening, compact.related, g, result, direction=direction, default_edges=default_edges)
+        return _text(g, deepening, compact.related, g, result, direction=direction, default_edges=default_edges,
+                     limit=limit, own=own)
 
     @tool(read_only, "read")
     def get_entities(ids: list[str], fields: list[str] | None = None, graph: str | None = None) -> dict[str, Any]:

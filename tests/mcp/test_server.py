@@ -502,7 +502,9 @@ def test_an_edge_type_the_graph_does_not_have_is_named(falkordb_connection, grap
     server = create_server(falkordb_connection, graph.name)
 
     def related(*types):
-        return _call_tool(server, "related", {"node_id": "b", "edge_types": list(types)}).structured_content
+        return _call_tool(
+            server, "related", {"node_id": "b", "edge_types": list(types), "format": "json"}
+        ).structured_content
 
     typo = related("CALL")
     assert typo["total"] == 0
@@ -527,7 +529,7 @@ def test_an_edge_type_past_the_servers_result_cap_is_not_called_absent(falkordb_
     server = create_server(falkordb_connection, graph.name)
     graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 20)  # the client reads its labels under it too
     try:
-        got = {t: _call_tool(server, "related", {"node_id": "b", "edge_types": [t]}).structured_content
+        got = {t: _call_tool(server, "related", {"node_id": "b", "edge_types": [t], "format": "json"}).structured_content
                for t in [*types, "CALL"]}
     finally:
         graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)

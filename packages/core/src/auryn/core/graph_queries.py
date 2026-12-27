@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -1213,7 +1213,7 @@ _DISPATCH_SOURCES = (
 # override may leave a parameter unnamed, which the fast pass need not count.)
 _SAME_ARITY_OVERRIDE_SCHEMES = ("java://", "csharp://", "kotlin://")
 # Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
-_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT n.id, s.id"
 # One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
 # whole caller set is never shipped to Python when `limit` is small. A sibling override's `super.m()`
 # is filtered out BEFORE the cap, so it never uses up a row: a caller is dropped when it is a Method
@@ -1230,34 +1230,32 @@ _CALLERS_OF = (
 )
 
 
-def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str, str]]:
-    """(interface sources, base-class sources -> their name) for the methods `ids`. Same-name methods
-    on an ancestor are the dispatch candidates; when that ancestor OVERLOADS the name (several
-    methods), only those with the same parameter count as the reached method are kept -- a call to
-    `read(string)` must not count for the override of `read(int)` -- and in Java/C#/Kotlin, whose
-    overrides keep the base's parameter list, a lone base method of another count is not kept either."""
-    ifaces: set[str] = set()
-    bases: dict[str, str] = {}
+def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """(interface sources, base-class sources) for the methods `ids`: the id of each method a call may have
+    been written against -> which of `ids` that call may run. Same-name methods on an ancestor are the
+    dispatch candidates; when that ancestor OVERLOADS the name (several methods), only those with the same
+    parameter count as the reached method are kept -- a call to `read(string)` must not count for the
+    override of `read(int)` -- and in Java/C#/Kotlin, whose overrides keep the base's parameter list, a lone
+    base method of another count is not kept either."""
+    ifaces: dict[str, set[str]] = {}
+    bases: dict[str, set[str]] = {}
     by_pair: dict[tuple[str, str], list[tuple]] = {}
     for i in range(0, len(ids), _DISPATCH_CHUNK):
         rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ifaces": _INTERFACE_LABELS,
                                                   **_CTOR_PARAMS},
                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-        for nid, tid, sid, sname, is_iface, s_arity, n_arity in rows:
-            by_pair.setdefault((nid, tid), []).append((sid, sname, is_iface, s_arity, n_arity))
-        for (sid,) in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
+        for nid, tid, sid, _sname, is_iface, s_arity, n_arity in rows:
+            by_pair.setdefault((nid, tid), []).append((sid, is_iface, s_arity, n_arity))
+        for nid, sid in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
-            ifaces.add(sid)
+            ifaces.setdefault(sid, set()).add(nid)
     for (nid, _tid), cands in by_pair.items():
         # an overload set on that ancestor, or a language whose overrides keep the parameter list:
         # keep the same-arity ones only
         if len(cands) > 1 or nid.startswith(_SAME_ARITY_OVERRIDE_SCHEMES):
-            cands = [c for c in cands if c[3] == c[4]]
-        for sid, sname, is_iface, _sa, _na in cands:
-            if is_iface:
-                ifaces.add(sid)
-            else:
-                bases[sid] = sname
+            cands = [c for c in cands if c[2] == c[3]]
+        for sid, is_iface, _sa, _na in cands:
+            (ifaces if is_iface else bases).setdefault(sid, set()).add(nid)
     return ifaces, bases
 
 
@@ -1282,7 +1280,7 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
         if not frontier or truncated:
             break
         ifaces, bases = _dispatch_sources(graph, frontier)
-        targets = sorted(set(frontier) | ifaces | set(bases))
+        targets = sorted({*frontier, *ifaces, *bases})
         nxt: list[str] = []
         cap = limit + len(seen) + len(added) + 1
         for i in range(0, len(targets), _DISPATCH_CHUNK):
@@ -1314,6 +1312,147 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
     related_nodes = sorted([*seen.values(), *_attach_file_paths(graph, list(added.values()))],
                            key=lambda r: (r.get("name") or ""))
     return {**direct, "related": related_nodes, "total": len(related_nodes), "truncated": truncated}
+
+
+# What a class, file or module holds: every type and callable below it. Only HAS_* links are followed more
+# than one step. `DEFINES` can't be: a Go, Java, Rust, C++ or Lean File also DEFINES the Package, Module or
+# Namespace it is a part of, and that node HAS the functions of all the other files.
+_HOLDS = f"{_CONTAINS}|HAS_PROCEDURE|HAS_THEOREM"
+_HELD = (f"MATCH (c:Entity {{id: $id}})-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
+         "RETURN DISTINCT m.id, m.name, labels(m)")
+_SHARED_BY_FILES = ["Package", "Module", "Crate", "Namespace"]
+_FILE_DEFINES = ("MATCH (f:Entity {id: $id})-[:DEFINES]->(x:Entity) WHERE NOT any(l IN labels(x) WHERE l IN $shared) "
+                 "RETURN DISTINCT x.id, x.name, labels(x), f.path")
+# The only link to its file a Kotlin, C#, PHP, Swift, Ruby or Julia type has.
+_DEFINED_IN_FILE = ("MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(x:Entity) "
+                    "RETURN DISTINCT x.id, x.name, labels(x), f.path")
+# What a file's types hold, without what another file defines: a Go method, a C++ method defined out of line,
+# a method of a reopened Ruby class or a Swift extension (those carry their own `file_path`, C# `file`).
+_HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
+                  "WHERE NOT ()-[:DEFINES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
+                  "RETURN DISTINCT m.id, m.name, labels(m), coalesce(m.file_path, m.file)")
+# One row per DISTINCT callee, with the callers among $ids: `_CALLERS_OF` the other way round.
+_CALLEES_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:CALLS]->(m) "
+               "WITH m, collect(DISTINCT n.id) AS callers RETURN m, callers LIMIT $cap")
+
+
+def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """(callables, types) that `center` (a class, struct, interface, file, module, package...) holds, at any
+    depth, as {id: name}. A type counts because it can be called itself: a Python call to a class without
+    an `__init__` of its own is a CALLS edge to the class. A file holds what it defines, never what
+    another file of its package does."""
+    rows = [tuple(r) for r in graph.ro_query(_HELD, {"id": center["id"]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    if center.get("label") == "File":
+        own = [*graph.ro_query(_FILE_DEFINES, {"id": center["id"], "shared": _SHARED_BY_FILES},
+                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set,
+               *graph.ro_query(_DEFINED_IN_FILE, {"id": center["id"]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        rows += [(mid, name, labels) for mid, name, labels, _path in own if set(labels) & set(CALLABLE_LABELS)]
+        path = own[0][3] if own else None
+        types = sorted({mid for mid, _name, labels, _path in own if not set(labels) & set(CALLABLE_LABELS)})
+        for i in range(0, len(types), _DISPATCH_CHUNK):
+            rows += [(mid, name, labels) for mid, name, labels, its_file in graph.ro_query(
+                _HELD_BY_TYPES, {"ids": types[i:i + _DISPATCH_CHUNK]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+                     if its_file in (None, path)]
+    callables: dict[str, str] = {}
+    held_types: dict[str, str] = {}
+    for mid, name, labels in rows:
+        if mid != center["id"]:
+            (callables if set(labels) & set(CALLABLE_LABELS) else held_types)[str(mid)] = str(name or mid)
+    return callables, held_types
+
+
+def _calls_of_all(graph: Graph, roots: dict[str, str], direction: str, max_depth: int, limit: int,
+                  dispatched: Collection[str] | None = None) -> tuple[dict[str, dict], bool]:
+    """The callers (`direction` "in") or callees ("out") of all `roots` ({id: name}) together, one level at a
+    time: a query per level (two when callers cross dispatch), not a walk per root, and none after `limit`
+    nodes. Returns ({id: record}, whether `limit` stopped it). Calls between roots are left out.
+
+    A record says how many calls away it is (`hop`), and in `members[direction]` which roots it calls or is
+    called by at that distance. With `dispatched`, the roots that are methods, callers also cross interface /
+    base-class dispatch, as in `_callers_across_dispatch`; those come after the direct ones of their level and
+    carry `via_dispatch: true`."""
+    found: dict[str, dict] = {}
+    reach: dict[str, set[str]] = {rid: {rid} for rid in roots}  # node -> the roots it leads to
+    frontier = sorted(roots)
+    for hop in range(1, max_depth + 1):
+        sources: dict[str, set[str]] = {}
+        bases: dict[str, set[str]] = {}
+        if dispatched is not None:
+            ifaces, bases = _dispatch_sources(graph, [n for n in frontier if hop > 1 or n in dispatched])
+            for many in (ifaces, bases):
+                for sid, runs in many.items():
+                    sources.setdefault(sid, set()).update(runs)
+        level: dict[str, dict] = {}
+        for ids, across in ((frontier, False), (sorted(sources.keys() - set(frontier)), True)):
+            for i in range(0, len(ids), _DISPATCH_CHUNK):
+                # At most the roots and the nodes already found come back again, so a full reply holds
+                # more than `limit` nodes and the check below stops the walk.
+                params = {"ids": ids[i:i + _DISPATCH_CHUNK], "cap": limit + len(found) + len(roots) + 1}
+                if direction == "in":
+                    params["bases"] = sorted(bases) if across else []
+                rows = graph.ro_query(_CALLERS_OF if direction == "in" else _CALLEES_OF, params,
+                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+                for node, ends in rows:
+                    nid = node.properties.get("id")
+                    if nid is None or nid in roots or nid in found:
+                        continue
+                    if across:
+                        ends = sorted(set().union(*(sources[e] for e in ends)))
+                    indirect = across or (hop > 1 and all(found[e].get("via_dispatch") for e in ends))
+                    rec = level.get(nid)
+                    if rec is None:
+                        if len(found) + len(level) >= limit:
+                            return _with_members(found | level, reach, roots, direction), True
+                        rec = level[nid] = {**serialize_node_min(node), "direction": direction, "hop": hop}
+                        if indirect:
+                            rec["via_dispatch"] = True
+                    elif across and not rec.get("via_dispatch"):
+                        continue  # it calls a root directly: what it may also reach is not a call it makes
+                    elif not indirect:
+                        rec.pop("via_dispatch", None)
+                    reach.setdefault(nid, set()).update(*(reach[e] for e in ends))
+        if not level:
+            break
+        found |= level
+        frontier = sorted(level)
+    return _with_members(found, reach, roots, direction), False
+
+
+def _with_members(found: dict[str, dict], reach: dict[str, set[str]], roots: dict[str, str],
+                  direction: str) -> dict[str, dict]:
+    for nid, rec in found.items():
+        rec["members"] = {direction: {"hop": rec["hop"], "names": sorted({roots[r] for r in reach[nid]})}}
+    return found
+
+
+def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, limit: int) -> tuple[dict, dict[str, bool]]:
+    """The calls of a class, struct, interface, file or module: its own (a Python module's top-level code)
+    together with those of everything it holds. `result` is `related`'s calls-only answer for the node;
+    returns it with `related` widened to the callers (or callees) of its members, each record naming in
+    `members` the ones it reaches ("in") or is reached from ("out"), and {id: is it callable} of the node
+    and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is."""
+    center = result["center"]
+    callables, types = _members(graph, center)
+    if not callables and not types:
+        return result, {center["id"]: False}
+    roots = {center["id"]: str(center.get("name") or center["id"]), **types, **callables}
+    seen: dict[str, dict] = {}
+    truncated = False
+    for way in ("in", "out"):
+        if direction not in (way, "both"):
+            continue
+        # `related` crosses dispatch for direction "in" alone; so does this
+        found, stopped = _calls_of_all(graph, roots, way, max_depth, limit, callables if direction == "in" else None)
+        truncated = truncated or stopped
+        for nid, rec in found.items():
+            prev = seen.setdefault(nid, rec)
+            if prev is not rec:  # it calls one member and is called by another
+                prev["direction"] = "both"
+                prev["hop"] = min(prev["hop"], rec["hop"])
+                prev["members"].update(rec["members"])
+    nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
+    return ({**result, "related": nodes, "total": len(nodes), "truncated": truncated,
+             "through_members": len(callables)}, {rid: rid in callables for rid in roots})
 
 
 def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:
