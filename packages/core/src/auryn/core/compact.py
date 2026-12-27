@@ -797,10 +797,12 @@ def related(graph, result: dict, *, direction: str, default_edges: bool,
     head = [title, _count_line(noun, hits, 0, max_depth if calls_only else 1)]
     if result.get("through_members"):
         head[-1] += f"; of it and its {result['through_members']} methods/functions (calls between them left out)"
-    if not hits:
-        head[-1] = f"no {noun} in the graph"
+    if not hits:  # with a hint the graph is known to miss some, so don't say it has none
+        head[-1] = f"no {noun} {'found' if result.get('hint') else 'in the graph'}"
     if result.get("hint"):
         head.append(result["hint"])
+    if calls_only and not default_edges and center.label not in gq.CALLABLE_LABELS:
+        head.append("(its own calls only -- leave `edge_types` blank to add those of its methods/functions)")
     if result.get("truncated"):
         head.append(f"(walk stopped at limit={limit} nodes{' each way' if direction == 'both' else ''} "
                     "-- raise `limit` to see the rest)")

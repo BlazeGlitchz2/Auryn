@@ -170,6 +170,112 @@ def test_a_file_only_its_types_point_at(falkordb_connection, graph):
     assert "adder [calls add]" in text and "dropper [calls drop]" in text and "shipper" not in text
 
 
+def test_a_file_answers_for_the_functions_that_carry_its_path(falkordb_connection, graph):
+    # Ruby: a top-level `def` hangs off the Project and a method of a reopened class off the class, whose
+    # File is the one that opened it first. Only `file_path` (Roslyn: `file`) says they are in tasks.rb.
+    # Another project of the graph has a tasks.rb too, and its id starts with this one's.
+    graph.query(
+        "CREATE (p:Project {id: 'ruby://shop', name: 'shop'}), (q:Project {id: 'ruby://shop.admin', name: 'admin'}), "
+        "(f:File {id: 'ruby://shop/file/tasks.rb', name: 'tasks.rb', path: 'tasks.rb'}), (p)-[:HAS_FILE]->(f), "
+        "(g:File {id: 'ruby://shop.admin/file/tasks.rb', name: 'tasks.rb', path: 'tasks.rb'}), (q)-[:HAS_FILE]->(g), "
+        "(run:Function {id: 'ruby://shop.func.run()', name: 'run', file_path: 'tasks.rb'}), "
+        "(p)-[:HAS_FUNCTION]->(run), "
+        "(c:Class {id: 'ruby://shop/class/cart', name: 'Cart'}), "
+        "(ship:Method {id: 'ruby://shop/class/cart.func.ship()', name: 'ship', file_path: 'tasks.rb'}), "
+        "(add:Method {id: 'ruby://shop/class/cart.func.add()', name: 'add', file_path: 'cart.rb'}), "
+        "(pay:Method {id: 'ruby://shop/class/cart.func.pay()', name: 'pay', file: 'tasks.rb'}), "
+        "(c)-[:HAS_METHOD]->(ship), (c)-[:HAS_METHOD]->(add), (c)-[:HAS_METHOD]->(pay), "
+        "(wipe:Function {id: 'ruby://shop.admin.func.wipe()', name: 'wipe', file_path: 'tasks.rb'}), "
+        "(:Function {id: 'u1', name: 'runner'})-[:CALLS]->(run), "
+        "(:Function {id: 'u2', name: 'shipper'})-[:CALLS]->(ship), "
+        "(:Function {id: 'u3', name: 'adder'})-[:CALLS]->(add), "
+        "(:Function {id: 'u4', name: 'payer'})-[:CALLS]->(pay), "
+        "(:Function {id: 'u5', name: 'wiper'})-[:CALLS]->(wipe)"
+    )
+    text = _related(create_server(falkordb_connection, graph.name), node_id="ruby://shop/file/tasks.rb")
+    assert {n for n in ("runner", "shipper", "adder", "payer", "wiper") if n in text} == {"runner", "shipper", "payer"}
+
+
+def test_a_julia_file_answers_for_the_functions_its_methods_belong_to(falkordb_connection, graph):
+    graph.query(
+        "CREATE (f:File {id: 'julia://geo/file/area.jl', name: 'area.jl', path: 'area.jl'}), "
+        "(fn:Function {id: 'julia://geo.func.area', name: 'area'}), "
+        "(m:Method {id: 'julia://geo.func.area(circle)', name: 'area'}), "
+        "(fn)-[:HAS_METHOD]->(m), (m)-[:DEFINED_IN]->(f), "
+        "(:Method {id: 'julia://geo.func.report()', name: 'report'})-[:CALLS]->(fn)"
+    )
+    text = _related(create_server(falkordb_connection, graph.name), node_id="julia://geo/file/area.jl")
+    assert "report [calls area]" in text
+
+
+def test_a_kotlin_file_says_its_functions_are_not_linked_to_it(falkordb_connection, graph):
+    # The top-level `fun` hangs off the package and carries no file: `boot` can't be found from the File.
+    graph.query(
+        "CREATE (f:File {id: 'kotlin://shop/file/Util.kt', name: 'Util.kt', path: 'Util.kt'}), "
+        "(p:Package {id: 'kotlin://shop/package/shop', name: 'shop'}), (p)-[:HAS_FILE]->(f), "
+        "(t:Function {id: 'kotlin://shop/package/shop.fn.tax()', name: 'tax'}), (p)-[:HAS_FUNCTION]->(t), "
+        "(:Function {id: 'kotlin://shop/package/shop.fn.boot()', name: 'boot'})-[:CALLS]->(t)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="kotlin://shop/file/Util.kt")
+    assert "no callers found" in text and "in the graph -- ask for one by name, or for their package" in text
+    assert "no callers in the graph" not in text
+    assert "not linked" not in _related(server, node_id="kotlin://shop/package/shop")
+
+
+@pytest.mark.parametrize("link", ["HAS_MODULE", "HAS_SUBMODULE"])  # Ruby; Rust and Julia
+def test_a_module_holds_the_modules_nested_in_it(falkordb_connection, graph, link):
+    # billing.rb: `module Billing; def self.open`. charges.rb: `module Billing; module Charges; def self.run`.
+    graph.query(
+        "CREATE (a:File {id: 'ruby://shop/file/billing.rb', name: 'billing.rb', path: 'billing.rb'}), "
+        "(b:File {id: 'ruby://shop/file/charges.rb', name: 'charges.rb', path: 'charges.rb'}), "
+        "(m:Module {id: 'ruby://shop/module/billing', name: 'Billing'}), (m)-[:DEFINED_IN]->(a), "
+        "(n:Module {id: 'ruby://shop/module/billing.charges', name: 'Charges'}), (n)-[:DEFINED_IN]->(b), "
+        f"(m)-[:{link}]->(n), "
+        "(open:Method {id: 'ruby://shop/module/billing.func.open()', name: 'open', file_path: 'billing.rb'}), "
+        "(run:Method {id: 'ruby://shop/module/billing.charges.func.run()', name: 'run', file_path: 'charges.rb'}), "
+        "(m)-[:HAS_METHOD]->(open), (n)-[:HAS_METHOD]->(run), "
+        "(:Function {id: 'u1', name: 'opener'})-[:CALLS]->(open), "
+        "(:Function {id: 'u2', name: 'charger'})-[:CALLS]->(run)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    module = _related(server, node_id="ruby://shop/module/billing")
+    assert "opener [calls open]" in module and "charger [calls run]" in module
+    # a file still answers for itself: the nested module is written in the other one
+    first = _related(server, node_id="ruby://shop/file/billing.rb")
+    assert "opener [calls open]" in first and "charger" not in first
+    second = _related(server, node_id="ruby://shop/file/charges.rb")
+    assert "charger [calls run]" in second and "opener" not in second
+
+
+def test_a_header_with_a_forward_declaration_does_not_hold_the_class(falkordb_connection, graph):
+    # store.h: `class IStore { virtual int read() = 0; };`. service.h: `class IStore;`. The class is DEFINED_IN
+    # both. No file has a body for `read`: the header that declares it is the only one it can belong to.
+    graph.query(
+        "CREATE (a:File {id: 'cpp://db/file/store.h', name: 'store.h', path: 'store.h'}), "
+        "(b:File {id: 'cpp://db/file/service.h', name: 'service.h', path: 'service.h'}), "
+        "(c:Class {id: 'cpp://db.class.istore', name: 'IStore'}), (c)-[:DEFINED_IN]->(a), (c)-[:DEFINED_IN]->(b), "
+        "(a)-[:DEFINES]->(c), (b)-[:DECLARES]->(c), "
+        "(r:Method {id: 'cpp://db.class.istore.method.read()', name: 'read'}), (c)-[:HAS_METHOD]->(r), "
+        "(a)-[:DECLARES]->(r), (:Function {id: 'cpp://db.func.load()', name: 'load'})-[:CALLS]->(r)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    assert "load [calls read]" in _related(server, node_id="cpp://db/file/store.h")
+    assert "no callers in the graph" in _related(server, node_id="cpp://db/file/service.h")
+
+
+def test_naming_calls_on_a_class_says_that_its_methods_are_left_out(falkordb_connection, graph):
+    graph.query(
+        "CREATE (k:Class {id: 'K', name: 'K'}), (a:Method {id: 'K.a', name: 'a'}), (k)-[:HAS_METHOD]->(a), "
+        "(:Function {id: 'use', name: 'use'})-[:CALLS]->(a)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    named = _related(server, node_id="K", edge_types=["CALLS"])
+    assert "use" not in named.split("(its own calls only")[0] and "leave `edge_types` blank" in named
+    assert "its own calls only" not in _related(server, node_id="K")
+    assert "its own calls only" not in _related(server, node_id="K.a", edge_types=["CALLS"])
+
+
 def test_a_module_keeps_its_own_top_level_calls(falkordb_connection, graph):
     # app.py calls `setup` at the top level and `main` under `if __name__ == ...`; `main` calls `serve`.
     # A Module stores no source: the edge carries the code of its call lines.

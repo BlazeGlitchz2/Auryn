@@ -1314,26 +1314,62 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
     return {**direct, "related": related_nodes, "total": len(related_nodes), "truncated": truncated}
 
 
-# What a class, file or module holds: every type and callable below it. Only HAS_* links are followed more
-# than one step. `DEFINES` can't be: a Go, Java, Rust, C++ or Lean File also DEFINES the Package, Module or
-# Namespace it is a part of, and that node HAS the functions of all the other files.
-_HOLDS = f"{_CONTAINS}|HAS_PROCEDURE|HAS_THEOREM"
+# What a class, file or module holds: every type, nested module and callable below it. A sub-package or a
+# sub-namespace is not inside its parent: it answers for itself. Only HAS_* links are followed more than one
+# step. `DEFINES` can't be: a Go, Java, Rust, C++ or Lean File also DEFINES the Package, Module or Namespace it
+# is a part of, and that node HAS the functions of all the other files.
+_HOLDS = f"{_CONTAINS}|HAS_PROCEDURE|HAS_THEOREM|HAS_MODULE|HAS_SUBMODULE"
 _HELD = (f"MATCH (c:Entity {{id: $id}})-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
          "RETURN DISTINCT m.id, m.name, labels(m)")
-_SHARED_BY_FILES = ["Package", "Module", "Crate", "Namespace"]
-_FILE_DEFINES = ("MATCH (f:Entity {id: $id})-[:DEFINES]->(x:Entity) WHERE NOT any(l IN labels(x) WHERE l IN $shared) "
-                 "RETURN DISTINCT x.id, x.name, labels(x), f.path")
-# The only link to its file a Kotlin, C#, PHP, Swift, Ruby or Julia type has.
-_DEFINED_IN_FILE = ("MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(x:Entity) "
-                    "RETURN DISTINCT x.id, x.name, labels(x), f.path")
+# What a File is linked to itself, one query per kind of link.
+_FILE_HOLDS = (
+    "MATCH (f:Entity {id: $id})-[:DEFINES]->(x:Entity) "
+    "WHERE NOT any(l IN labels(x) WHERE l IN ['Package', 'Module', 'Crate', 'Namespace']) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+    # C and C++: a prototype, or a pure virtual method, that no file has a body for
+    "MATCH (f:Entity {id: $id})-[:DECLARES]->(x:Entity) WHERE NOT ()-[:DEFINES]->(x) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+    # The only link to its file a Kotlin, C#, PHP, Swift or Ruby type has. A C++ type has one to every header
+    # with a forward declaration of it (`class Store;`) too: those only DECLARE it.
+    "MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(x:Entity) WHERE NOT (f)-[:DECLARES]->(x) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+    # Julia: a file defines methods, and a call is an edge to the function they are methods of
+    "MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(:Method)<-[:HAS_METHOD]-(x:Function) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+)
 # What a file's types hold, without what another file defines: a Go method, a C++ method defined out of line,
 # a method of a reopened Ruby class or a Swift extension (those carry their own `file_path`, C# `file`).
 _HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
-                  "WHERE NOT ()-[:DEFINES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
+                  "WHERE NOT ()-[:DEFINES|DECLARES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
                   "RETURN DISTINCT m.id, m.name, labels(m), coalesce(m.file_path, m.file)")
+# Neither linked to its File nor carrying its path: nothing in the graph says which file it is in.
+_KOTLIN_FILE_HINT = ("this file's top-level functions are not linked to it in the graph -- ask for one by name, "
+                     "or for their package")
 # One row per DISTINCT callee, with the callers among $ids: `_CALLERS_OF` the other way round.
 _CALLEES_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:CALLS]->(m) "
                "WITH m, collect(DISTINCT n.id) AS callers RETURN m, callers LIMIT $cap")
+
+
+def _is_callable(labels: Sequence[str]) -> bool:
+    return not set(labels).isdisjoint(CALLABLE_LABELS)
+
+
+def _callables_at(graph: Graph, file_id: str, path: str) -> list[tuple]:
+    """The functions and methods that carry `path` as their own file: the only thing that ties a Ruby or Swift
+    function, or a method of a class reopened or extended in this file, to the File `file_id`. Only those of the
+    file's own project: two projects of a graph may each have a `lib/util.rb`."""
+    project = file_id.split("/file/", 1)[0]
+    # a longer project id that starts the same (`csharp://shop/api` and `csharp://shop/api.tests`)
+    others = graph.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $project AND p.id <> $project RETURN p.id",
+                            {"project": project}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    theirs = tuple(f"{pid}{sep}" for (pid,) in others for sep in "/.")
+    rows: list[tuple] = []
+    for label in ("Function", "Method"):  # by label: `file_path` has no index
+        rows += [tuple(r) for r in graph.ro_query(
+            f"MATCH (m:{label}) WHERE m.file_path = $path OR m.file = $path RETURN m.id, m.name, labels(m)",
+            {"path": path}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    ours = (f"{project}/", f"{project}.")
+    return [r for r in rows if str(r[0]).startswith(ours) and not str(r[0]).startswith(theirs)]
 
 
 def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]]:
@@ -1341,14 +1377,17 @@ def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]
     depth, as {id: name}. A type counts because it can be called itself: a Python call to a class without
     an `__init__` of its own is a CALLS edge to the class. A file holds what it defines, never what
     another file of its package does."""
-    rows = [tuple(r) for r in graph.ro_query(_HELD, {"id": center["id"]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    params = {"id": center["id"]}
+    rows = [tuple(r) for r in graph.ro_query(_HELD, params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
     if center.get("label") == "File":
-        own = [*graph.ro_query(_FILE_DEFINES, {"id": center["id"], "shared": _SHARED_BY_FILES},
-                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set,
-               *graph.ro_query(_DEFINED_IN_FILE, {"id": center["id"]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
-        rows += [(mid, name, labels) for mid, name, labels, _path in own if set(labels) & set(CALLABLE_LABELS)]
-        path = own[0][3] if own else None
-        types = sorted({mid for mid, _name, labels, _path in own if not set(labels) & set(CALLABLE_LABELS)})
+        for query in _FILE_HOLDS:
+            rows += [tuple(r) for r in graph.ro_query(query, params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        path = graph.ro_query("MATCH (f:Entity {id: $id}) RETURN f.path", params,
+                              timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set[0][0]
+        # a language links its callables to the File or gives them its path: no scan where the links are there
+        if path and not any(_is_callable(labels) for _mid, _name, labels in rows):
+            rows += _callables_at(graph, center["id"], path)
+        types = sorted({mid for mid, _name, labels in rows if not _is_callable(labels)})
         for i in range(0, len(types), _DISPATCH_CHUNK):
             rows += [(mid, name, labels) for mid, name, labels, its_file in graph.ro_query(
                 _HELD_BY_TYPES, {"ids": types[i:i + _DISPATCH_CHUNK]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
@@ -1357,15 +1396,16 @@ def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]
     held_types: dict[str, str] = {}
     for mid, name, labels in rows:
         if mid != center["id"]:
-            (callables if set(labels) & set(CALLABLE_LABELS) else held_types)[str(mid)] = str(name or mid)
+            (callables if _is_callable(labels) else held_types)[str(mid)] = str(name or mid)
     return callables, held_types
 
 
 def _calls_of_all(graph: Graph, roots: dict[str, str], direction: str, max_depth: int, limit: int,
                   dispatched: Collection[str] | None = None) -> tuple[dict[str, dict], bool]:
     """The callers (`direction` "in") or callees ("out") of all `roots` ({id: name}) together, one level at a
-    time: a query per level (two when callers cross dispatch), not a walk per root, and none after `limit`
-    nodes. Returns ({id: record}, whether `limit` stopped it). Calls between roots are left out.
+    time: one query per level, or up to four when callers cross dispatch (two find the interface/base methods,
+    one more their callers), not a walk per root, and none after `limit` nodes. Each takes `_DISPATCH_CHUNK`
+    ids at once. Returns ({id: record}, whether `limit` stopped it). Calls between roots are left out.
 
     A record says how many calls away it is (`hop`), and in `members[direction]` which roots it calls or is
     called by at that distance. With `dispatched`, the roots that are methods, callers also cross interface /
@@ -1432,6 +1472,8 @@ def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, 
     `members` the ones it reaches ("in") or is reached from ("out"), and {id: is it callable} of the node
     and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is."""
     center = result["center"]
+    if center.get("label") == "File" and str(center["id"]).startswith("kotlin://"):
+        result = {**result, "hint": result.get("hint") or _KOTLIN_FILE_HINT}
     callables, types = _members(graph, center)
     if not callables and not types:
         return result, {center["id"]: False}
