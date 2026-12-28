@@ -35,7 +35,7 @@ def first_level(output: str, top: str) -> list[str]:
         name = m.group(1)
         if name.startswith(top + "/"):
             sub = name[len(top) + 1:].split("/", 1)[0]
-            if sub and sub not in out:
+            if sub not in out:  # "" for `t.Run("/a")` (`TestX//a`): no pattern runs it alone
                 out.append(sub)
     return out
 
@@ -120,8 +120,10 @@ def run_args(selected: list[str], recorded: dict[str, list[str]], limit: int = 3
 def _left_out(selected: set[str], recorded: list[str]) -> list[str]:
     """The highest recorded subtests neither selected, nor an ancestor or a descendant of one:
     skipping them runs exactly the selection, plus any subtest no recording saw."""
-    def related(name: str) -> bool:
-        return any(name == s or s.startswith(name + "/") or name.startswith(s + "/") for s in selected)
-    keep = {r for r in recorded if not related(r)}
+    def prefixes(name: str) -> list[str]:  # its ancestors, nearest last
+        parts = name.split("/")
+        return ["/".join(parts[:i]) for i in range(1, len(parts))]
+    near = set(selected) | {a for s in selected for a in prefixes(s)}  # selected, or an ancestor of one
+    keep = {r for r in recorded if r not in near and not any(a in selected for a in prefixes(r))}
     # the highest only: a skipped subtest skips its descendants
-    return sorted(r for r in keep if not any(r.startswith(k + "/") for k in keep if k != r))
+    return sorted(r for r in keep if not any(a in keep for a in prefixes(r)))

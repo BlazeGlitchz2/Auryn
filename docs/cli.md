@@ -679,9 +679,14 @@ package init, `TestMain`, the suite's setup and the server it starts, and the su
 subtests (which count as it). So a change to the setup selects every subtest, and a change only some
 subtests run selects those. One process per subtest, rather than counter snapshots around each subtest
 in one process: code a suite runs once and shares (a pool that starts a server on first use) runs
-inside whichever subtest asked first, and the others depend on it without running it. The recording
+inside whichever subtest asked first, and the others depend on it without running it. What subtests
+run only together is every subtest's: the test is built counting how often each block runs, and also
+runs with none of its subtests (its setup alone); a block the whole run ran more often than the
+subtests did alone, net of the setup each process repeats, joins every subtest's coverage. That is the
+test's code after its subtests, and one subtest's effect on another (B calls V only after A ran). The recording
 takes a process start (and the suite's setup) per subtest. A subtest whose name changes from run to run
-(a time, a random value) doesn't run alone: its test is recorded whole, with a warning. Run the
+(a time, a random value) or is empty (`t.Run("/a")`) doesn't run alone, and a test that fails with none of
+its subtests can't be split: such a test is recorded whole, with a warning. Run the
 selection with `tests-for --go-args`: a plain `go test -run '^(A|B)$'` can't take subtest ids.
 
 ### `tests-for`

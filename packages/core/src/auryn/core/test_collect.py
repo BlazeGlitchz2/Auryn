@@ -1403,7 +1403,7 @@ def _junit_failures(path: str, cwd: str) -> list[str]:
 
 
 # go: per package, build the test binary once, then each test alone
-def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) -> dict[str, str]:
+def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner, counts=False) -> dict[str, str]:
     """Each package's test binary, built with coverage: {pkg: binary}. One `go test -c -o DIR`
     builds many packages at once, compiling a shared dependency once and linking side by side;
     separate builds run together would each compile it again. A binary is named as go names it (the
@@ -1426,8 +1426,9 @@ def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) ->
     for i, rd in enumerate(rounds):
         dest = os.path.join(tmp, f"bin{i}")
         os.makedirs(dest)
-        res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", dest + os.sep,
-                        *[_go_arg(p) for p in rd]], cwd, env, timeout)
+        # `counts`: how often each block ran, not whether (atomic: subtests run in parallel)
+        res = _sh(go + ["test", "-c", "-cover", *(["-covermode=atomic"] if counts else []), f"-coverpkg={module}/...",
+                        "-o", dest + os.sep, *[_go_arg(p) for p in rd]], cwd, env, timeout)
         for pkg, name in rd.items():
             b = os.path.join(dest, name + (".test.exe" if os.name == "nt" else ".test"))  # go adds .exe on Windows
             if os.path.exists(b):
@@ -1515,6 +1516,43 @@ def _go_child_profile(go: list[str], covdir: str, out_file: str, cwd: str, env: 
     return pids, (out_file if ok else None), ok
 
 
+def _go_block_counts(*profiles: str | None) -> dict[str, int]:
+    """How often each block ran (`file:l1.c1,l2.c2` -> count), over coverprofiles of an atomic or count
+    build: the same block in several profiles (a process and its children) adds up."""
+    out: dict[str, int] = defaultdict(int)
+    for prof in profiles:
+        if not prof or not os.path.exists(prof):
+            continue
+        with open(prof, errors="replace") as f:
+            for ln in f:
+                block, _, rest = ln.strip().rpartition(" ")
+                if not block or ln.startswith("mode:"):
+                    continue
+                try:
+                    out[block.rpartition(" ")[0]] += int(rest)
+                except ValueError:
+                    continue
+    return out
+
+
+def _go_more_than_alone(whole: str, whole_child: str | None, alone: list[tuple[str, str | None]], bare: str,
+                        bare_child: str | None, dest: str) -> str | None:
+    """A coverprofile (at `dest`) of the blocks the whole run of a test ran more often than its
+    subtests did, each alone in a process (`alone`), net of the test run with none of its subtests
+    (`bare`: the setup every such process repeats). None when there are none."""
+    total, base = _go_block_counts(whole, whole_child), _go_block_counts(bare, bare_child)
+    expected = defaultdict(int, base)
+    for prof, child in alone:
+        for block, n in _go_block_counts(prof, child).items():
+            expected[block] += n - base.get(block, 0)
+    more = [b for b, n in total.items() if n > max(expected[b], 0)]
+    if not more:
+        return None
+    with open(dest, "w") as f:
+        f.write("mode: set\n" + "".join(f"{b} 1 1\n" for b in more))
+    return dest
+
+
 def _has_blocks(profile: str) -> bool:
     with open(profile, errors="replace") as f:
         return any(ln.strip() and not ln.startswith("mode:") for ln in f)
@@ -1550,7 +1588,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         by_pkg[pkg].append(name)
     log(f"  {len(ids)} tests in {len(by_pkg)} packages; building their test binaries")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
-        bins = _go_build_tests(go, module, list(by_pkg), cwd, env, r.timeout, tmp, out.errors, r.name)
+        bins = _go_build_tests(go, module, list(by_pkg), cwd, env, r.timeout, tmp, out.errors, r.name,
+                               counts=r.subtests)
         jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
         log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
 
@@ -1595,21 +1634,37 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         runs = _parallel(one, [(pkg, name, None) for pkg, name in jobs], r.jobs, log)
         # `subtests`: each first-level subtest the run started, alone in a process of its own (its
         # setup with it), recorded as a case of its test (go_subtests)
-        subs = [(pkg, name, s) for (pkg, name, _), *_rest, output in runs if r.subtests
-                for s in go_subtests.first_level(output, name)]
-        whole: list[str] = []  # tests recorded whole after all: a subtest didn't run alone
+        found = {(pkg, name): go_subtests.first_level(output, name) for (pkg, name, _), *_rest, output in runs
+                 if r.subtests}
+        whole: set[str] = set()  # tests recorded whole after all, and why
+        why: dict[str, str] = {}
+        for (pkg, name), names in found.items():
+            if "" in names:  # `t.Run("/a")`: no pattern runs it alone
+                whole.add(f"{pkg}::{name}")
+                why[f"{pkg}::{name}"] = "a subtest with an empty name"
+        # each subtest alone, and the test with none of its subtests (its setup alone: what one process
+        # runs whatever the subtest, to tell what the subtests ran together that none ran alone)
+        subs = [(pkg, name, s) for (pkg, name), names in found.items() if names and f"{pkg}::{name}" not in whole
+                for s in [*names, ""]]
         cases: dict[tuple[str, str], list] = defaultdict(list)
+        bare: dict[tuple[str, str], tuple] = {}
         if subs:
-            log(f"  running their {len(subs)} subtests, each alone")
+            log(f"  running their {len(subs) - len({j[:2] for j in subs})} subtests, each alone")
             for res in _parallel(one, subs, r.jobs, log, what="subtests"):
                 (pkg, name, sub), output = res[0], res[-1]
+                if sub == "":
+                    bare[(pkg, name)] = res
+                    if not res[3] or not os.path.exists(res[2]):
+                        whole.add(f"{pkg}::{name}")
+                        why[f"{pkg}::{name}"] = "it failed with none of its subtests"
+                    continue
                 cases[(pkg, name)].append(res)
-                if not go_subtests.ran(output, name, sub) and res[3]:  # a name that changes run to run
-                    whole.append(f"{pkg}::{name}")
+                if not go_subtests.ran(output, name, sub):  # a name that changes run to run
+                    whole.add(f"{pkg}::{name}")
+                    why[f"{pkg}::{name}"] = f"subtest {sub} did not run alone (a name that changes run to run?)"
         if whole:
-            log(f"  WARNING: {r.name}: {len(set(whole))} tests are recorded whole, not by subtest (a subtest "
-                f"named differently each run doesn't run alone), e.g. {sorted(set(whole))[0]}")
-        whole_set = set(whole)
+            first = sorted(whole)[0]
+            log(f"  WARNING: {r.name}: {len(whole)} tests are recorded whole, not by subtest, e.g. {first}: {why[first]}")
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
@@ -1624,17 +1679,15 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
         for (pkg, name, _), rid, prof, ok, secs, child, lost, skipped, _output in runs:
             full = _prefix(r.root, rid)
-            by_sub = cases.get((pkg, name)) if f"{pkg}::{name}" not in whole_set else None
+            by_sub = cases.get((pkg, name)) if f"{pkg}::{name}" not in whole else None
             if by_sub:  # recorded by its subtests: each is a case of the test, with its own outcome
-                # what the whole run ran that no subtest's run did (the test's code after its subtests,
-                # one subtest's effect on another) is every subtest's: a change there needs them all
-                rest = coverage(prof, child) if os.path.exists(prof) else {}
+                # what the whole run ran more often than its subtests did alone, net of the setup each
+                # process repeats, is every subtest's: the test's code after its subtests, and one
+                # subtest's effect on another (B runs V only after A ran: V ran once alone, twice whole)
                 covs = {res[1]: coverage(res[2], res[5]) for res in by_sub if os.path.exists(res[2])}
-                for cov in covs.values():
-                    for p, ls in cov.items():
-                        if p in rest:
-                            rest[p] = rest[p] - ls
-                rest = {p: ls for p, ls in rest.items() if ls}
+                rest = _go_more_than_alone(prof, child, [(res[2], res[5]) for res in by_sub],
+                                           bare[(pkg, name)][2], bare[(pkg, name)][5], prof + ".rest")
+                rest = coverage(rest, None) if rest else {}
                 for _job, rid_, _prof, sok, _secs, _child, slost, sskipped, _out in by_sub:
                     sid = _prefix(r.root, rid_)
                     if rid_ in covs:
@@ -1667,6 +1720,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 elif not any(not res[3] for res in by_sub):  # failed outside every subtest alone: whole
                     out.failed.append(full)
                 failed += 1
+            if lost and by_sub:  # a process the whole run started died unrecorded: so may each subtest's
+                out.unrecorded += [_prefix(r.root, res[1]) for res in by_sub]
             if lost and not by_sub:  # with a profile of its own or not (one that ran out of time)
                 out.unrecorded.append(full)
             # skipped here (`t.Skip`: a flag, a platform, a missing service): what it tests never

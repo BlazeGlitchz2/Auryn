@@ -3227,6 +3227,8 @@ func C() int { return 3 }
 func Shared() int { return 4 }
 
 func After() int { return 5 }
+
+func Value() int { return 6 }
 """
 
 _SUBTESTS_TEST = """package m
@@ -3249,7 +3251,12 @@ var aRan, bRan bool
 
 func TestSuite(t *testing.T) {
 	Setup() // a suite's setup: every subtest needs it
-	t.Run("TestA", func(t *testing.T) { A(); Shared(); aRan = true })
+	t.Run("TestA", func(t *testing.T) { A(); Shared(); Value(); aRan = true })
+	t.Run("sib", func(t *testing.T) {
+		if aRan {
+			Value() // only after TestA: never when run alone
+		}
+	})
 	t.Run("group", func(t *testing.T) {
 		t.Run("b case", func(t *testing.T) { B(); bRan = true })
 		t.Run("child", func(t *testing.T) {
@@ -3276,6 +3283,10 @@ func TestSuite(t *testing.T) {
 }
 
 func TestPlain(t *testing.T) { Shared() }
+
+func TestOdd(t *testing.T) {
+	t.Run("/a", func(t *testing.T) { Shared() }) // "TestOdd//a": no pattern runs it alone
+}
 """
 
 
@@ -3301,9 +3312,11 @@ def test_go_subtests_are_recorded_apart(tmp_path):
     _go_subtests_repo(tmp_path)
     res = test_collect.collect(str(tmp_path))
     assert res.errors == [] and res.failed == []
-    assert sorted(res.coverage) == [".::TestPlain", ".::TestSuite/TestA", ".::TestSuite/fails", ".::TestSuite/group",
-                                    ".::TestSuite/par", ".::TestSuite/skipped"]
-    setup, a, b, c, shared, after = 5, 7, 9, 11, 13, 15
+    assert sorted(res.coverage) == [".::TestOdd", ".::TestPlain", ".::TestSuite/TestA", ".::TestSuite/fails",
+                                    ".::TestSuite/group", ".::TestSuite/par", ".::TestSuite/sib", ".::TestSuite/skipped"]
+    setup, a, b, c, shared, after, value = 5, 7, 9, 11, 13, 15, 17
+    # what one subtest runs only after another (sib calls Value after TestA ran): every subtest's
+    assert value in _lines(res, ".::TestSuite/sib") and value in _lines(res, ".::TestSuite/par")
     for rid in res.coverage:
         if rid.startswith(".::TestSuite/"):
             assert setup in _lines(res, rid), rid  # the suite's setup: every subtest's
@@ -3314,7 +3327,7 @@ def test_go_subtests_are_recorded_apart(tmp_path):
     assert c not in _lines(res, ".::TestSuite/TestA") and shared in _lines(res, ".::TestSuite/par")
     assert _lines(res, ".::TestPlain") == {shared}
     assert res.skipped_cases == [".::TestSuite/skipped"] and ".::TestSuite/TestA" in res.passed_cases
-    assert sorted(res.measured) == [".::TestPlain", ".::TestSuite"] and res.unrecorded == []
+    assert sorted(res.measured) == [".::TestOdd", ".::TestPlain", ".::TestSuite"] and res.unrecorded == []
 
 
 @pytest.mark.skipif(not shutil.which("go") or not shutil.which("bash") or os.name == "nt",
