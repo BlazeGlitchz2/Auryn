@@ -1802,8 +1802,13 @@ def test_the_extra_uv_is_asked_for_is_the_one_that_holds_the_database(monkeypatc
     core's, whose one requirement is the package the local server opens, under a marker that
     `install` reads the platform by."""
     root = Path(__file__).resolve().parents[2]
-    tool = tomllib.loads((root / "pyproject.toml").read_text())["project"]
-    core = tomllib.loads((root / "packages" / "core" / "pyproject.toml").read_text())["project"]
+
+    def project(path: Path) -> dict:  # the auryn-* pinned requirements sit under the build hook's table
+        data = tomllib.loads(path.read_text())
+        return data["project"] | data["tool"]["hatch"].get("metadata", {}).get("hooks", {}).get("custom", {})
+
+    tool = project(root / "pyproject.toml")
+    core = project(root / "packages" / "core" / "pyproject.toml")
     assert _UV_ADDS[-1] == _UV_ADDS_NAMED[-1] == f"{tool['name']}[embedded]" == f"{cli_module._UV_TOOL}[embedded]"
     [through] = map(Requirement, tool["optional-dependencies"]["embedded"])
     assert (through.name, through.extras) == (core["name"], {"embedded"})
