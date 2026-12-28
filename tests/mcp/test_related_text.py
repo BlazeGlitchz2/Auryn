@@ -1,5 +1,5 @@
-"""`related` answers in compact text by default: it follows calls unless told otherwise, lists every
-node one line each (nothing cut), and names the links it did not follow."""
+"""`related` answers in compact text by default: it follows calls and every other use unless told otherwise,
+lists every node one line each (nothing cut), and names the links it did not follow."""
 
 from __future__ import annotations
 
@@ -46,14 +46,83 @@ def _seed(graph) -> None:
                 "-[:IMPORTS]->(p)")
 
 
-def test_blank_edge_types_follow_calls_only(falkordb_connection, graph):
+def test_blank_edge_types_follow_no_structure(falkordb_connection, graph):
     _seed(graph)
     text = _related(create_server(falkordb_connection, graph.name), node_id="target", max_depth=3)
-    assert "2 callers in 1 file" in text and "hops" not in text  # this walk records no distances
+    assert "2 callers in 1 file; 1 direct, 1 up to 3 hops" in text
     assert "L10  helper" in text and "call L12: target()" in text
-    assert "L20  cmd" in text
+    assert "L20  cmd (hop 2)" in text
     assert "other/u" not in text and "a.go\n" not in text.replace("pkg/a.go\n", "")  # no imports / files
     assert "other links here, not followed: DEFINES 1 -- pass edge_types=[...]" in text
+
+
+def _seed_uses(graph) -> None:
+    # class Store: `use` calls its `save`, `keep` takes a Store, Cache extends it, `main` calls `keep`, a test ran
+    # `save`, and an endpoint of a kind no code here knows is served by it.
+    graph.query(
+        "CREATE (k:Class {id: 'Store', name: 'Store', file_path: 's.py', line_start: 1}), "
+        "(save:Method {id: 'Store.save', name: 'save', file_path: 's.py', line_start: 2}), (k)-[:HAS_METHOD]->(save), "
+        "(:Function {id: 'use', name: 'use', file_path: 'u.py', line_start: 1})-[:CALLS {lines: [2]}]->(save), "
+        "(keep:Function {id: 'keep', name: 'keep', file_path: 'u.py', line_start: 5})-[:DEPENDS_ON]->(k), "
+        "(:Class {id: 'Cache', name: 'Cache', file_path: 'c.py', line_start: 1})-[:EXTENDS]->(k), "
+        "(:Function {id: 'main', name: 'main', file_path: 'm.py', line_start: 1})-[:CALLS {lines: [3]}]->(keep), "
+        "(:Function {id: 't', name: 'test_save', file_path: 't.py'})-[:COVERS]->(save), "
+        "(:Topic {id: 'topic', name: 'saves'})-[:BRAND_NEW_LINK]->(save), "
+        "(:File {id: 'f', name: 's.py', path: 's.py'})-[:DEFINES]->(k)"
+    )
+    graph.query("MATCH (n) WHERE NOT n:Entity SET n:Entity")
+
+
+def test_blank_edge_types_follow_every_use(falkordb_connection, graph):
+    _seed_uses(graph)
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="Store")
+    assert text.startswith("callers and other links of Store")
+    assert "4 callers and other links in 2 files; 3 not by calls alone, tagged with the link" in text
+    assert "use [calls save]\n      call L2" in text
+    assert "keep [DEPENDS_ON Store]" in text and "Cache [EXTENDS Store; Class]" in text
+    assert "saves [BRAND_NEW_LINK save; Topic]" in text  # no list of link types to add it to
+    assert "test_save" not in text and "other links here, not followed: DEFINES 1 --" in text
+
+    # one level further: `main` calls `keep`, which is no caller of Store
+    text = _related(server, node_id="Store", max_depth=2)
+    assert "main [reaches Store by CALLS/DEPENDS_ON] (hop 2)" in text
+    got = json.loads(_related(server, node_id="Store", max_depth=2, format="json"))
+    links = {r["id"]: r.get("links") for r in got["related"]}
+    assert links["use"] is None and links["main"] == {"in": ["CALLS", "DEPENDS_ON"]}
+    assert got["edge_types"] == ["BRAND_NEW_LINK", "CALLS", "DEPENDS_ON", "EXTENDS"]
+
+
+def test_other_links_of_a_function(falkordb_connection, graph):
+    _seed_uses(graph)
+    server = create_server(falkordb_connection, graph.name)
+    out = _related(server, node_id="keep", direction="out")
+    assert "1 callees and other links in 1 file" in out and "Store [DEPENDS_ON; Class]" in out
+    both = _related(server, node_id="keep", direction="both")
+    assert "main [caller]" in both and "Store [DEPENDS_ON out; Class]" in both
+    graph.query("MATCH (m:Function {id: 'main'}), (k:Function {id: 'keep'}) CREATE (k)-[:REFERENCES]->(m)")
+    assert "main [REFERENCES out; caller]" in _related(server, node_id="keep", direction="both")
+    save = _related(server, node_id="Store.save")
+    assert "use" in save and "saves [BRAND_NEW_LINK; Topic]" in save
+    assert "other links here, not followed: COVERS 1, HAS_METHOD 1" in save
+
+
+def test_a_caller_that_also_takes_the_type_is_a_caller(falkordb_connection, graph):
+    _seed_uses(graph)
+    graph.query("MATCH (u:Function {id: 'use'}), (k:Class {id: 'Store'}) CREATE (u)-[:DEPENDS_ON]->(k)")
+    assert "use [calls save]" in _related(create_server(falkordb_connection, graph.name), node_id="Store")
+
+
+def test_callers_come_before_other_links_at_the_limit(falkordb_connection, graph):
+    _seed_uses(graph)
+    text = _related(create_server(falkordb_connection, graph.name), node_id="Store", limit=1)
+    assert "use [calls save]" in text and "keep" not in text and "walk stopped at limit=1" in text
+
+
+def test_a_function_that_calls_itself_is_its_own_caller(falkordb_connection, graph):
+    graph.query("CREATE (f:Function {id: 'f', name: 'walk', file_path: 'w.py', line_start: 1}), (f)-[:CALLS {lines: [3]}]->(f)")
+    text = _related(create_server(falkordb_connection, graph.name), node_id="f", max_depth=2)
+    assert "1 callers in 1 file" in text and "L1  walk\n      call L3" in text
 
 
 def test_named_edge_types_are_followed(falkordb_connection, graph):
@@ -71,9 +140,9 @@ def test_the_links_not_followed_are_listed_in_one_order():
 
     links = Links()
     links.rows = [("IMPORTS", 3), ("HAS_FUNCTION", 1), ("DEFINES", 1)]
-    first = compact._other_links(links, "n", "in")
+    first = compact._other_links(links, "n", "in", ["CALLS"])
     links.rows = [("DEFINES", 1), ("HAS_FUNCTION", 1), ("IMPORTS", 3)]
-    assert first == compact._other_links(links, "n", "in") and "IMPORTS 3, DEFINES 1, HAS_FUNCTION 1 --" in first
+    assert first == compact._other_links(links, "n", "in", ["CALLS"]) and "IMPORTS 3, DEFINES 1, HAS_FUNCTION 1 --" in first
 
 
 def test_nothing_is_cut(falkordb_connection, graph):
@@ -107,7 +176,7 @@ def test_a_class_answers_with_the_calls_of_its_methods(falkordb_connection, grap
     )
     server = create_server(falkordb_connection, graph.name)
     text = _related(server, node_id="K")
-    assert "1 callers in 1 file; of it and its 2 methods/functions (calls between them left out)" in text
+    assert "1 callers in 1 file; of it and its 2 methods/functions (links between them left out)" in text
     assert "L9  use [calls a, b]" in text
     assert "L2  a" not in text  # its own method calling another is not a caller of the class
 
@@ -235,8 +304,7 @@ def test_functions_are_searched_by_path_only_where_a_path_is_all_they_have(graph
     graph.query("CREATE (f:File {id: $id, name: 'a.src', path: 'a.src'}), "
                 "(:Interface {id: 'i', name: 'Store'})-[:DEFINED_IN]->(f)", {"id": file_id})
     counting = _Counting(graph)
-    result = {"center": {"id": file_id, "label": "File", "name": "a.src"}, "related": [], "truncated": False}
-    gq.member_calls(counting, result, direction="in", max_depth=1, limit=10)
+    gq.related_uses(counting, file_id, limit=10)
     assert any("m.file_path = $path OR" in query for query in counting.texts) is searched
 
 
@@ -425,7 +493,7 @@ def test_a_node_made_of_packages_says_to_ask_for_one(falkordb_connection, graph,
         "(run)-[:CALLS]->(main), (:Function {id: 'use', name: 'use'})-[:CALLS]->(run)"
     )
     server = create_server(falkordb_connection, graph.name)
-    says = f"it is made of {parts}, so only its own calls are here -- ask for one of its {parts}, files or classes"
+    says = f"it is made of {parts}, so only its own links are here -- ask for one of its {parts}, files or classes"
     text = _related(server, node_id=node_id)
     assert "no callers found" in text and says in text and "Run" not in text
     assert says in json.loads(_related(server, node_id=node_id, format="json"))["hint"]
@@ -619,13 +687,13 @@ def test_the_servers_reply_cap_is_lifted_for_a_class(falkordb_connection, server
 
 
 @pytest.mark.parametrize("methods, callers, says, listed", [
-    (8, 2, "it may hold more functions and types than that, so only its own calls are here", 0),
-    (2, 9, "some calls may be missing here", 5),
+    (8, 2, "it may hold more functions and types than that, so only its own links are here", 0),
+    (2, 9, "some links may be missing here", 5),
 ])
 def test_a_reply_cap_that_cannot_be_lifted_is_said(server_cap_6, methods, callers, says, listed):
     _seed_class(server_cap_6, methods, callers)
     graph = _CantLiftCap(server_cap_6)
-    answer, own = gq.member_calls(graph, gq.related(graph, "K", "in", ["CALLS"]), direction="in", max_depth=1, limit=200)
+    answer, own = gq.related_uses(graph, "K")
     assert answer["truncated"] is True and answer["server_capped"] is True and answer["total"] >= listed
     assert not {r["id"] for r in answer["related"]} & {f"m{i}" for i in range(1, 9)}  # its own methods are not callers
     text = compact.related(graph, answer, direction="in", default_edges=True, own=own)
@@ -643,10 +711,9 @@ class _Counting:
         return self._graph.ro_query(*args, **kwargs)
 
 
-def _member_calls(graph, **kwargs) -> tuple[dict, int]:
+def _uses_counted(graph, **kwargs) -> tuple[dict, int]:
     counting = _Counting(graph)
-    result = {"center": {"id": "K", "label": "Class", "name": "K"}, "related": [], "truncated": False}
-    return gq.member_calls(counting, result, direction="in", **kwargs)[0], counting.queries
+    return gq.related_uses(counting, "K", **kwargs)[0], counting.queries
 
 
 def test_members_are_walked_together_and_not_past_the_limit(graph):
@@ -656,11 +723,11 @@ def test_members_are_walked_together_and_not_past_the_limit(graph):
            "<-[:CALLS]-(:Function {id: 'c' + toString(i), name: 'c' + toString(i), file_path: 'c.ts'})"
            "<-[:CALLS]-(:Function {id: 'd' + toString(i), name: 'd' + toString(i), file_path: 'd.ts'})")
     graph.query(add, {"lo": 1, "hi": 2})
-    few, few_queries = _member_calls(graph, max_depth=1, limit=200)
+    few, few_queries = _uses_counted(graph, max_depth=1, limit=200)
     graph.query(add, {"lo": 3, "hi": 60})
-    many, many_queries = _member_calls(graph, max_depth=1, limit=200)
+    many, many_queries = _uses_counted(graph, max_depth=1, limit=200)
     assert (few["total"], many["total"]) == (2, 60) and many_queries == few_queries  # not one walk per method
-    capped, capped_queries = _member_calls(graph, max_depth=3, limit=5)
+    capped, capped_queries = _uses_counted(graph, max_depth=3, limit=5)
     assert (capped["total"], capped["truncated"]) == (5, True) and capped_queries <= many_queries
 
 

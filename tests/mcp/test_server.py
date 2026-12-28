@@ -1131,14 +1131,14 @@ def test_deepening_keeps_shallow_projects_observed_during_traversal(
         "(b:Function {id:'ts://demo/pkg/call', name:'callTs'}) "
         "CREATE (a)-[:CALLS]->(b)"
     )
-    original = gq.related
+    original = gq.related_uses  # what a blank `edge_types` runs
 
     def related(*args, **kwargs):
         out = original(*args, **kwargs)
         graph.query("MATCH (p:Project {id:'go://demo'}) SET p.depth = 'deep'")
         return out
 
-    monkeypatch.setattr(gq, "related", related)
+    monkeypatch.setattr(gq, "related_uses", related)
     server = create_server(falkordb_connection, graph.name)
     note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out", "format": "json"}).structured_content["deepening"]
     assert note["projects"] == ["Go", "TS"]
@@ -1191,14 +1191,14 @@ def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connec
         "(:Project {id:'ts://demo', name:'TS', depth:'deep'}), "
         "(:Function {id:'go://demo/pkg/run', name:'runGo'})"
     )
-    original = gq.related
+    original = gq.related_uses  # what a blank `edge_types` runs
 
     def related(*args, **kwargs):  # a concurrent fast resync lands mid-read
         out = original(*args, **kwargs)
         graph.query("MATCH (p:Project) SET p.depth = 'fast'")
         return out
 
-    monkeypatch.setattr(gq, "related", related)
+    monkeypatch.setattr(gq, "related_uses", related)
     server = create_server(falkordb_connection, graph.name)
     note = _call_tool(server, "related", {"node_id": "runGo", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["go://demo"]

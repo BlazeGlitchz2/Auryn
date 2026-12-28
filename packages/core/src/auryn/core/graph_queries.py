@@ -1027,14 +1027,30 @@ def _validated_rel_type_pattern(rel_types: Sequence[str]) -> str:
     return "|".join(rel_types)
 
 
+def _link_types(graph: Graph) -> list[str]:
+    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
+    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
+                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    return sorted(rows[0][0])
+
+
+# Links that don't say one thing uses another: where code is written, what it is made of (every HAS_* link too) and
+# which file or module imports which; and two records about it, the tests that ran it and the commits that changed it.
+_NOT_USES = frozenset({"DEFINES", "DECLARES", "DEFINED_IN", "CONTAINS", "IMPORTS", "INCLUDES", "COVERS", "CHANGED"})
+
+
+def use_links(graph: Graph) -> list[str]:
+    """The link types of `graph` that say one thing uses another: all it has but HAS_* and `_NOT_USES`, so that a
+    type a new ingestor writes is followed without a change here."""
+    return [t for t in _link_types(graph)
+            if _SAFE_REL_TYPE.match(t) and not t.startswith("HAS_") and t not in _NOT_USES]
+
+
 def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
     """What to say when `graph` has no edge of some of the asked `edge_types` (a misspelled `CALL`,
     or `EXTENDS` in a C project), with the types it has: following none of them finds nothing, which
     reads as "no callers"."""
-    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
-    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
-                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-    have = sorted(rows[0][0])
+    have = _link_types(graph)
     absent = [t for t in edge_types if t not in have]
     return f"no {' or '.join(absent)} edges in this graph; it has: {', '.join(have) or 'none'}" if absent else None
 
@@ -1042,6 +1058,14 @@ def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
 def _check_limit(limit: int) -> None:
     if type(limit) is not int or limit < 1:
         raise ValueError(f"limit must be a positive integer, got {limit!r}")
+
+
+def _check_walk(direction: str, max_depth: int, limit: int) -> None:
+    if direction not in ("in", "out", "both"):
+        raise ValueError(f"direction must be 'in', 'out', or 'both', got {direction!r}")
+    if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
+        raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
+    _check_limit(limit)
 
 
 def impact_of(
@@ -1125,12 +1149,7 @@ def related(
     center = node_summary(graph, node_id)
     if center is None:
         return None
-    if direction not in ("in", "out", "both"):
-        raise ValueError(f"direction must be 'in', 'out', or 'both', got {direction!r}")
-    if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
-        raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
-
-    _check_limit(limit)
+    _check_walk(direction, max_depth, limit)
 
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
@@ -1363,6 +1382,11 @@ _KOTLIN_FILE_HINT = ("this file's top-level functions are not linked to it in th
 # One row per DISTINCT callee, with the callers among $ids: `_CALLERS_OF` the other way round.
 _CALLEES_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:CALLS]->(m) "
                "WITH m, collect(DISTINCT n.id) AS callers RETURN m, callers LIMIT $cap")
+# The same over the other links, with the types that join the two. `%s`: the types.
+_USERS_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[r:%s]->(n) "
+             "WITH m, collect(DISTINCT n.id) AS used, collect(DISTINCT type(r)) AS links RETURN m, used, links LIMIT $cap")
+_USED_BY = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[r:%s]->(m) "
+            "WITH m, collect(DISTINCT n.id) AS users, collect(DISTINCT type(r)) AS links RETURN m, users, links LIMIT $cap")
 
 
 def _is_callable(labels: Sequence[str]) -> bool:
@@ -1436,19 +1460,35 @@ def _members(graph: CapWatch, center: dict) -> tuple[dict[str, str], dict[str, s
     return callables, held_types
 
 
-def _calls_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str, max_depth: int, limit: int,
-                  dispatched: Collection[str] | None = None) -> tuple[dict[str, dict], bool]:
-    """The callers (`direction` "in") or callees ("out") of all `roots` ({id: name}) together, one level at a
-    time: one query per level, or up to four when callers cross dispatch (two find the interface/base methods,
-    one more their callers), not a walk per root, and none after `limit` nodes. Each takes `_DISPATCH_CHUNK`
-    ids at once. Returns ({id: record}, whether `limit` stopped it). Calls between roots are left out.
+def _links_on_the_way(found: dict[str, dict], ends: Sequence[str], types: Sequence[str], direction: str) -> set[str]:
+    """The link types on the way to a node that links of `types` (none: a call) join to `ends`, nodes of `found` or
+    roots. Empty when calls alone lead to it."""
+    before = [((found.get(e) or {}).get("links") or {}).get(direction) for e in ends]
+    if not types and not all(before):
+        return set()
+    called = [["CALLS"] if e in found else [] for e in ends]  # a root is where the way starts
+    return {*(types or ["CALLS"]), *(t for links, call in zip(before, called) for t in links or call)}
 
-    A record says how many calls away it is (`hop`), and in `members[direction]` which roots it calls or is
-    called by at that distance. With `dispatched`, the roots that are methods, callers also cross interface /
-    base-class dispatch, as in `_callers_across_dispatch`; those come after the direct ones of their level and
-    carry `via_dispatch: true`."""
+
+def _uses_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str, max_depth: int, limit: int,
+                 types: Sequence[str], dispatched: Collection[str] | None = None) -> tuple[dict[str, dict], bool]:
+    """What uses (`direction` "in") or is used by ("out") all `roots` ({id: name}) together, over calls and the
+    other links of `types`, one level at a time: two queries per level, or up to five when callers cross dispatch
+    (two find the interface/base methods, one more their callers), not a walk per root, and none after `limit`
+    nodes. Each takes `_DISPATCH_CHUNK` ids at once. Returns ({id: record}, whether `limit` stopped it). Links
+    between roots are left out; a function alone may call itself.
+
+    A record says how many links away it is (`hop`), and in `members[direction]` which roots it uses or is used by
+    at that distance, when there are several. Callers and callees come before the others of their level. A node
+    that calls alone don't lead to carries in `links[direction]` the link types on the way. With `dispatched`, the
+    roots that are methods, callers also cross interface / base-class dispatch, as in `_callers_across_dispatch`;
+    those come after the direct ones of their level and carry `via_dispatch: true`."""
     found: dict[str, dict] = {}
     reach: dict[str, set[str]] = {rid: {rid} for rid in roots}  # node -> the roots it leads to
+    inside = roots if len(roots) > 1 else {}
+    calls = _CALLERS_OF if direction == "in" else _CALLEES_OF
+    others = "|".join(t for t in types if t != "CALLS")
+    linked = (_USERS_OF if direction == "in" else _USED_BY) % others
     frontier = sorted(roots)
     for hop in range(1, max_depth + 1):
         sources: dict[str, set[str]] = {}
@@ -1459,23 +1499,23 @@ def _calls_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str
                 for sid, runs in many.items():
                     sources.setdefault(sid, set()).update(runs)
         level: dict[str, dict] = {}
-        for ids, across in ((frontier, False), (sorted(sources.keys() - set(frontier)), True)):
+        steps = [(calls, frontier, False), (calls, sorted(sources.keys() - set(frontier)), True)]
+        for query, ids, across in [*steps, (linked, frontier, False)] if others else steps:
             for i in range(0, len(ids), _DISPATCH_CHUNK):
                 # At most the roots and the nodes already found come back again, so a full reply holds
                 # more than `limit` nodes and the check below stops the walk. (One the server cut shorter is
                 # noted by the CapWatch.)
                 params = {"ids": ids[i:i + _DISPATCH_CHUNK], "cap": limit + len(found) + len(roots) + 1}
-                if direction == "in":
+                if query is _CALLERS_OF:
                     params["bases"] = sorted(bases) if across else []
-                rows = graph.ro_query(_CALLERS_OF if direction == "in" else _CALLEES_OF, params,
-                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-                for node, ends in rows:
+                for node, ends, *by in graph.ro_query(query, params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
                     nid = node.properties.get("id")
-                    if nid is None or nid in roots or nid in found:
+                    if nid is None or nid in inside or nid in found:
                         continue
                     if across:
                         ends = sorted(set().union(*(sources[e] for e in ends)))
                     indirect = across or (hop > 1 and all(found[e].get("via_dispatch") for e in ends))
+                    links = _links_on_the_way(found, ends, by[0] if by else (), direction)
                     rec = level.get(nid)
                     if rec is None:
                         if len(found) + len(level) >= limit:
@@ -1483,10 +1523,17 @@ def _calls_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str
                         rec = level[nid] = {**serialize_node_min(node), "direction": direction, "hop": hop}
                         if indirect:
                             rec["via_dispatch"] = True
-                    elif across and not rec.get("via_dispatch"):
+                        if links:
+                            rec["links"] = {direction: sorted(links)}
+                    elif (across and not rec.get("via_dispatch")) or (by and "links" not in rec):
                         continue  # it calls a root directly: what it may also reach is not a call it makes
-                    elif not indirect:
-                        rec.pop("via_dispatch", None)
+                    else:
+                        if not indirect:
+                            rec.pop("via_dispatch", None)
+                        if not links:
+                            rec.pop("links", None)
+                        elif "links" in rec:
+                            rec["links"] = {direction: sorted(links.union(rec["links"][direction]))}
                     reach.setdefault(nid, set()).update(*(reach[e] for e in ends))
         if not level:
             break
@@ -1497,73 +1544,91 @@ def _calls_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str
 
 def _with_members(found: dict[str, dict], reach: dict[str, set[str]], roots: dict[str, str],
                   direction: str) -> dict[str, dict]:
-    for nid, rec in found.items():
-        rec["members"] = {direction: {"hop": rec["hop"], "names": sorted({roots[r] for r in reach[nid]})}}
+    if len(roots) > 1:
+        for nid, rec in found.items():
+            rec["members"] = {direction: {"hop": rec["hop"], "names": sorted({roots[r] for r in reach[nid]})}}
     return found
 
 
-def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, limit: int) -> tuple[dict, dict[str, bool]]:
-    """The calls of a class, struct, interface, file or module: its own (a Python module's top-level code)
-    together with those of everything it holds. `result` is `related`'s calls-only answer for the node;
-    returns it with `related` widened to the callers (or callees) of its members, each record naming in
-    `members` the ones it reaches ("in") or is reached from ("out"), and {id: is it callable} of the node
-    and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is.
+def _answers_for(graph: Graph, reader: CapWatch, center: dict) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """(callables, types) as {id: name} that an answer for `center` covers: a function itself; for a class, struct,
+    interface, file or module, everything it holds. And what to say when that leaves something out.
 
-    Some keep their own calls only, with a `hint` that says so: a node that holds more than `_MAX_MEMBERS`, and
-    one made of packages (a Project, a Go or Java build module). Those packages are not among what it holds
-    here, so calls from them would look like calls from outside.
+    Some answer for themselves only: a node that holds more than `_MAX_MEMBERS`, and one made of packages (a
+    Project, a Go or Java build module). Those packages are not among what it holds here, so links from them would
+    look like links from outside."""
+    def only_itself(why: str, parts: str = "modules, files or classes") -> tuple[dict, dict, str]:
+        return {}, {}, f"{why}, so only its own links are here -- ask for one of its {parts}"
 
-    When the server cuts replies and this connection can't lift that, `truncated` and `server_capped` are set."""
-    center = result["center"]
-    if (center.get("label") == "File" and str(center["id"]).startswith("kotlin://")
-            and _kotlin_functions_unlinked(graph, str(center["id"]))):
-        result = {**result, "hint": result.get("hint") or _KOTLIN_FILE_HINT}
-
-    def with_hint(answer: dict, hint: str) -> dict:
-        return {**answer, "hint": "; ".join(filter(None, (answer.get("hint"), hint)))}
-
-    def own_calls_only(why: str, parts: str = "modules, files or classes") -> tuple[dict, dict[str, bool]]:
-        hint = f"{why}, so only its own calls are here -- ask for one of its {parts}"
-        return with_hint(result, hint), {center["id"]: False}
-
-    if center.get("label") == "Project":
-        return own_calls_only("it is a whole project")
-    below = {t for (t,) in graph.ro_query(_PARTS, {"id": center["id"]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set}
-    reader = CapWatch(graph, read_cap(graph))
-    capped = (f"the server cuts a reply at {reader.cap} rows, and this connection can't lift that (set RESULTSET_SIZE "
-              "-1 on the server)")
+    cid, label = str(center["id"]), center.get("label")
+    if label in CALLABLE_LABELS:
+        return {cid: str(center.get("name") or cid)}, {}, None
+    if label == "Project":
+        return only_itself("it is a whole project")
+    below = {t for (t,) in graph.ro_query(_PARTS, {"id": cid}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set}
     members = ({}, {}) if "HAS_PACKAGE" in below else _members(reader, center)
     if members is None:
-        if reader.hit:
-            result = {**result, "truncated": True, "server_capped": True}
-            return own_calls_only(f"{capped}; it may hold more functions and types than that")
-        return own_calls_only(f"it holds more than {_MAX_MEMBERS:,} functions and types")
-    callables, types = members
-    if not callables and not types:
-        if not below:
-            return result, {center["id"]: False}
+        return only_itself(f"{_server_cuts(reader)}; it may hold more functions and types than that" if reader.hit
+                           else f"it holds more than {_MAX_MEMBERS:,} functions and types")
+    if below and not any(members):
         made_of = " and ".join(sorted({_MADE_OF[t] for t in below}))
-        return own_calls_only(f"it is made of {made_of}", f"{made_of}, files or classes")
-    roots = {center["id"]: str(center.get("name") or center["id"]), **types, **callables}
+        return only_itself(f"it is made of {made_of}", f"{made_of}, files or classes")
+    unlinked = label == "File" and cid.startswith("kotlin://") and _kotlin_functions_unlinked(graph, cid)
+    return *members, _KOTLIN_FILE_HINT if unlinked else None
+
+
+def _server_cuts(reader: CapWatch) -> str:
+    return (f"the server cuts a reply at {reader.cap} rows, and this connection can't lift that (set RESULTSET_SIZE "
+            "-1 on the server)")
+
+
+def related_uses(graph: Graph, node_id: str, direction: str = "in", max_depth: int = 1,
+                 limit: int = DEFAULT_TRAVERSAL_LIMIT) -> tuple[dict | None, dict[str, bool]]:
+    """`related` when no edge type is named: what uses `node_id` ("in"), or what it uses ("out"), over every link of
+    the graph but the structure ones (`use_links`), nearest first. A class, struct, interface, file or module
+    answers for everything it holds (`_answers_for`); links between those are left out. `_uses_of_all` says what a
+    record carries.
+
+    Returns `related`'s answer (None if `node_id` is unknown), and {id: is it callable} of the node and what it
+    holds. When the server cuts replies and this connection can't lift that, `truncated` and `server_capped` are
+    set."""
+    center = node_summary(graph, node_id)
+    if center is None:
+        return None, {}
+    _check_walk(direction, max_depth, limit)
+    types = use_links(graph)
+    reader = CapWatch(graph, read_cap(graph))
+    callables, held_types, hint = _answers_for(graph, reader, center)
+    members_cut = reader.hit
+    roots = {center["id"]: str(center.get("name") or center["id"]), **held_types, **callables}
     seen: dict[str, dict] = {}
     truncated = False
     for way in ("in", "out"):
         if direction not in (way, "both"):
             continue
         # `related` crosses dispatch for direction "in" alone; so does this
-        found, stopped = _calls_of_all(reader, roots, way, max_depth, limit, callables if direction == "in" else None)
+        found, stopped = _uses_of_all(reader, roots, way, max_depth, limit, types,
+                                      callables if direction == "in" else None)
         truncated = truncated or stopped
         for nid, rec in found.items():
             prev = seen.setdefault(nid, rec)
-            if prev is not rec:  # it calls one member and is called by another
+            if prev is not rec:  # it uses one of them and is used by another
                 prev["direction"] = "both"
                 prev["hop"] = min(prev["hop"], rec["hop"])
-                prev["members"].update(rec["members"])
+                for key in ("members", "links"):
+                    if key in rec:
+                        prev.setdefault(key, {}).update(rec[key])
     nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
-    answer = {**result, "related": nodes, "total": len(nodes), "truncated": truncated,
-              "through_members": len(callables)}
+    answer = {"center": center, "direction": direction, "edge_types": types, "max_depth": max_depth, "related": nodes,
+              "total": len(nodes), "truncated": truncated or reader.hit}
+    if len(roots) > 1:
+        answer["through_members"] = len(callables)
     if reader.hit:
-        answer = with_hint({**answer, "truncated": True, "server_capped": True}, f"{capped}: some calls may be missing here")
+        answer["server_capped"] = True
+        if not members_cut:
+            hint = "; ".join(filter(None, (hint, f"{_server_cuts(reader)}: some links may be missing here")))
+    if hint:
+        answer["hint"] = hint
     return answer, {rid: rid in callables for rid in roots}
 
 

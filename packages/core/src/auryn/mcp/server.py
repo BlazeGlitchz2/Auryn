@@ -55,7 +55,7 @@ Auryn codegraph of this repo -- query it, don't grep, for structural questions. 
 (1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
 related(node_id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
 "in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
-blank=calls, or name others e.g. ["EXTENDS","IMPLEMENTS"]; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
+blank=calls and other uses, or name some e.g. ["CALLS"], ["IMPORTS"]; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
 get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
@@ -628,19 +628,19 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         format: str | None = None,
         graph: str | None = None,
     ) -> Any:
-        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it (for calls, this includes calls made through an interface/base method it implements, tagged "via interface"); "out" = callees / what it points at. `edge_types` blank = CALLS (for a class, struct, interface, file or module: its own calls and those of its methods/functions); name others to follow them, e.g. ["EXTENDS","IMPLEMENTS"] for the type hierarchy, ["IMPORTS"], ["REFERENCES"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct ones with their call line, tests tagged, and the links not followed; `format="json"` gives ids."""
+        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it (for calls, this includes calls made through an interface/base method it implements, tagged "via interface"); "out" = callees / what it points at. `edge_types` blank = calls and every other use (type references, subtypes, endpoints...) but no structure (HAS_*, DEFINES, IMPORTS), and a class, struct, interface, file or module answers for its methods/functions too; name some to follow only them, e.g. ["CALLS"], ["EXTENDS","IMPLEMENTS"], ["IMPORTS"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct calls with their line, other links and tests tagged, and the links not followed; `format="json"` gives ids."""
         g, gname = _read_graph(graph)
         deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
         if ambiguous:
             return _json(ambiguous)
         default_edges = not edge_types
-        result = gq.related(g, node_id, direction, edge_types or list(compact.RELATED_DEFAULT_EDGES), max_depth, limit)
+        if default_edges:
+            result, own = gq.related_uses(g, node_id, direction, max_depth, limit)
+        else:
+            result, own = gq.related(g, node_id, direction, edge_types, max_depth, limit), None
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        own = None
-        if default_edges and result["center"].get("label") not in gq.CALLABLE_LABELS:
-            result, own = gq.member_calls(g, result, direction=direction, max_depth=max_depth, limit=limit)
         if _check_format(format):
             return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
         return _text(g, deepening, compact.related, g, result, direction=direction, default_edges=default_edges,
