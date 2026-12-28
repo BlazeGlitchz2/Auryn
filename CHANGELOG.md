@@ -826,12 +826,12 @@ All notable changes to Auryn are documented here. The format is based on
   or module it means its own calls and those of every method and function in it, at any depth (a
   module's classes and nested modules too), each tagged with the member it calls or is called by. A
   file answers for what it defines (a C or C++ header for what it declares), not for the rest of its
-  package. A project, or a node that holds more than 5,000 functions and types, keeps its own calls
-  only, and says so. The text lists every node up to `limit`, one line each under its file, direct
-  callers and callees with their call line, and names the link types it did not follow (`other links
-  here, not followed: IMPORTS 30 ...`). A walk that hits `limit` says so. Name the edge types to
-  follow any others (`["EXTENDS","IMPLEMENTS"]`, `["IMPORTS"]`), and pass `format="json"` for the
-  old records with ids.
+  package. A project, a build module made of packages (Go, Java, Kotlin), or a node that holds more
+  than 5,000 functions and types keeps its own calls only, and says so. The text lists every node up
+  to `limit`, one line each under its file, direct callers and callees with their call line, and names
+  the link types it did not follow (`other links here, not followed: IMPORTS 30 ...`). A walk that hits
+  `limit`, or a reply the server cut, says so. Name the edge types to follow any others
+  (`["EXTENDS","IMPLEMENTS"]`, `["IMPORTS"]`), and pass `format="json"` for the old records with ids.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
   releases; vendored third-party components (e.g. the ANTLR-generated PL/SQL grammar

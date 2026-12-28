@@ -8,6 +8,7 @@ import json
 
 import pytest
 from mcp.client import Client
+from redis.exceptions import ResponseError
 
 from auryn.core import compact
 from auryn.core import graph_queries as gq
@@ -393,6 +394,40 @@ def test_a_project_is_not_answered_for_what_it_holds(falkordb_connection, graph)
     assert "worker [calls main]" in _related(server, node_id="python://app/cli")
 
 
+@pytest.mark.parametrize("node_id, parts", [
+    ("go://app/module/app", "packages"), ("java://app/module/core", "packages"), ("java://app/package/com", "packages"),
+    ("rust://app/package/app", "crates"), ("cpp://app/namespace/app", "namespaces"),
+])
+def test_a_node_made_of_packages_says_to_ask_for_one(falkordb_connection, graph, node_id, parts):
+    # A go.mod module HAS its packages and nothing else, so it read as "no callers in the graph". A Gradle module may
+    # hold a class of the default package too: `Run`, in one of its packages, is not a caller from outside.
+    graph.query(
+        "CREATE (g:Module {id: 'go://app/module/app', name: 'app'}), (j:Module {id: 'java://app/module/core', name: 'core'}), "
+        "(com:Package {id: 'java://app/package/com', name: 'com'}), (c:Package {id: 'rust://app/package/app', name: 'app'}), "
+        "(n:Namespace {id: 'cpp://app/namespace/app', name: 'app'}), (main:Class {id: 'Main', name: 'Main'}), "
+        "(j)-[:HAS_TYPE]->(main), (j)-[:HAS_PACKAGE]->(com), (part:Package {id: 'part', name: 'part'}), "
+        "(g)-[:HAS_PACKAGE]->(part), (com)-[:HAS_SUBPACKAGE]->(part), (c)-[:HAS_TARGET]->(part), "
+        "(n)-[:HAS_SUBNAMESPACE]->(part), (run:Function {id: 'run', name: 'Run'}), (part)-[:HAS_FUNCTION]->(run), "
+        "(run)-[:CALLS]->(main), (:Function {id: 'use', name: 'use'})-[:CALLS]->(run)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    says = f"it is made of {parts}, so only its own calls are here -- ask for one of its {parts}, files or classes"
+    text = _related(server, node_id=node_id)
+    assert "no callers found" in text and says in text and "Run" not in text
+    assert says in json.loads(_related(server, node_id=node_id, format="json"))["hint"]
+    assert "use [calls Run]" in _related(server, node_id="part")
+
+
+def test_a_package_answers_for_itself_when_it_has_sub_packages(falkordb_connection, graph):
+    graph.query(
+        "CREATE (p:Package {id: 'p', name: 'jobs'}), (p)-[:HAS_SUBPACKAGE]->(:Package {id: 'q', name: 'cron'}), "
+        "(run:Function {id: 'run', name: 'run'}), (p)-[:HAS_FUNCTION]->(run), "
+        "(:Function {id: 'use', name: 'use'})-[:CALLS]->(run)"
+    )
+    text = _related(create_server(falkordb_connection, graph.name), node_id="p")
+    assert "use [calls run]" in text and "made of" not in text
+
+
 def test_naming_calls_on_a_class_says_that_its_methods_are_left_out(falkordb_connection, graph):
     graph.query(
         "CREATE (k:Class {id: 'K', name: 'K'}), (a:Method {id: 'K.a', name: 'a'}), (k)-[:HAS_METHOD]->(a), "
@@ -526,6 +561,64 @@ def test_a_node_further_away_is_not_said_to_call_the_member(falkordb_connection,
     assert "down [called by a]" in out and "deep [reached from a] (hop 2)" in out
 
 
+@pytest.fixture
+def server_cap_6(graph):
+    """The server's RESULTSET_SIZE set to 6, as a restart puts back its default (10,000); restored after."""
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 6)
+    try:
+        yield graph
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+
+
+class _CantLiftCap:
+    """A graph whose connection may not change the server's config (a read-only ACL user)."""
+
+    def __init__(self, graph):
+        self._inner, self._graph = graph, self
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def execute_command(self, *args):
+        if args[:2] == ("GRAPH.CONFIG", "SET"):
+            raise ResponseError("NOPERM this user has no permissions to run the 'graph.config' command")
+        return self._inner.execute_command(*args)
+
+
+def _seed_class(graph, methods: int, callers: int) -> None:
+    """Class K with `methods` methods m1..., the last of which calls m1, and `callers` callers c1... of m1."""
+    graph.query("CREATE (:Class {id: 'K', name: 'K'})")
+    graph.query("MATCH (k:Class {id: 'K'}) UNWIND range(1, $n) AS i "
+                "CREATE (k)-[:HAS_METHOD]->(:Method {id: 'm' + toString(i), name: 'm' + toString(i)})", {"n": methods})
+    graph.query("MATCH (m:Method {id: 'm1'}) UNWIND range(1, $n) AS i "
+                "CREATE (:Function {id: 'c' + toString(i), name: 'c' + toString(i)})-[:CALLS]->(m)", {"n": callers})
+    graph.query("MATCH (a:Method {id: $last}), (b:Method {id: 'm1'}) CREATE (a)-[:CALLS]->(b)", {"last": f"m{methods}"})
+
+
+def test_the_servers_reply_cap_is_lifted_for_a_class(falkordb_connection, server_cap_6):
+    # Six of the eight methods came back, so `m8` calling `m1` looked like a call from outside.
+    _seed_class(server_cap_6, methods=8, callers=9)
+    got = json.loads(_related(create_server(falkordb_connection, server_cap_6.name), node_id="K", format="json"))
+    assert {r["id"] for r in got["related"]} == {f"c{i}" for i in range(1, 10)} and got["through_members"] == 8
+    assert got["truncated"] is False and "server_capped" not in got
+
+
+@pytest.mark.parametrize("methods, callers, says, listed", [
+    (8, 2, "it may hold more functions and types than that, so only its own calls are here", 0),
+    (2, 9, "some calls may be missing here", 5),
+])
+def test_a_reply_cap_that_cannot_be_lifted_is_said(server_cap_6, methods, callers, says, listed):
+    _seed_class(server_cap_6, methods, callers)
+    graph = _CantLiftCap(server_cap_6)
+    answer, own = gq.member_calls(graph, gq.related(graph, "K", "in", ["CALLS"]), direction="in", max_depth=1, limit=200)
+    assert answer["truncated"] is True and answer["server_capped"] is True and answer["total"] >= listed
+    assert not {r["id"] for r in answer["related"]} & {f"m{i}" for i in range(1, 9)}  # its own methods are not callers
+    text = compact.related(graph, answer, direction="in", default_edges=True, own=own)
+    assert "the server cuts a reply at 6 rows" in text and "RESULTSET_SIZE" in text and says in text
+    assert "raise `limit`" not in text  # it would not help
+
+
 class _Counting:
     def __init__(self, graph):
         self._graph, self.queries, self.texts = graph, 0, []
@@ -585,3 +678,48 @@ def test_hops_are_shown_when_the_walk_records_them(graph):
     text = compact.related(graph, result, direction="in", default_edges=False)
     assert "2 callers in 1 file; 1 direct, 1 up to 3 hops" in text
     assert "cmd [via interface] (hop 2)" in text
+
+
+def test_external_symbols_of_one_name_are_told_apart(falkordb_connection, graph):
+    # The records keep the short name only: `httpx.get` and `requests.get` are both `get`.
+    graph.query(
+        "CREATE (k:Class {id: 'K', name: 'K'}), (load:Method {id: 'K.load', name: 'load'}), "
+        "(sync:Method {id: 'K.sync', name: 'sync'}), (k)-[:HAS_METHOD]->(load), (k)-[:HAS_METHOD]->(sync), "
+        "(r:Function {id: 'extern://python/requests.get', name: 'get'}), "
+        "(h:Function {id: 'extern://python/httpx.get', name: 'get'}), (n:Function {id: 'extern://python/len', name: 'len'}), "
+        "(d:Function {id: 'extern://python/json.dumps', name: 'dumps'}), (pack:Function {id: 'pack', name: 'pack'}), "
+        "(load)-[:CALLS]->(r), (load)-[:CALLS]->(h), (sync)-[:CALLS]->(h), (load)-[:CALLS]->(n), "
+        "(sync)-[:CALLS]->(pack), (pack)-[:CALLS]->(d)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="K.load", direction="out")
+    assert "3 external" in text
+    assert "external (3): extern://python/httpx.get, extern://python/requests.get, len" in text
+    # and for a class, which of its methods calls them
+    text = _related(server, node_id="K", direction="out", max_depth=2)
+    assert ("external (4): extern://python/httpx.get [called by load, sync], extern://python/requests.get [called by load], "
+            "len [called by load], dumps [reached from sync] (hop 2)") in text
+
+
+def test_the_note_says_when_the_deep_pass_cannot_run(falkordb_connection, graph):
+    # Its tool is missing: the calls stay missing however often the question is asked.
+    graph.query(
+        "CREATE (:Project {id: 'rust://demo', name: 'demo', depth: 'fast', commit_sha: 'a1', "
+        "deep_unavailable: 'rust-analyzer not found on PATH', deep_unavailable_sha: 'a1'}), "
+        "(b:Function {id: 'rust://demo/b', name: 'helper'}), (:Function {id: 'rust://demo/a', name: 'caller'})-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="rust://demo/b")
+    assert "deep analysis could not run for rust://demo (rust-analyzer not found on PATH)" in text
+    assert "until the deep pass lands" not in text and "don't re-query" in text
+
+    # a second project in the answer whose pass may still land
+    graph.query("MATCH (b:Function {id: 'rust://demo/b'}) CREATE (:Project {id: 'py://demo', name: 'demo', depth: 'fast'}), "
+                "(:Function {id: 'py://demo/c', name: 'binding'})-[:CALLS]->(b)")
+    text = _related(server, node_id="rust://demo/b")
+    assert "note: py://demo still at 'fast' depth" in text and "re-query to confirm" in text
+    assert "deep analysis could not run for rust://demo (" in text
+
+    graph.query("MATCH (p:Project {id: 'rust://demo'}) SET p.depth = 'deep'")
+    text = _related(server, node_id="rust://demo/b")
+    assert "note: demo still at 'fast' depth" in text and "could not run" not in text

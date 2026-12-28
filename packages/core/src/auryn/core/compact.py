@@ -289,6 +289,11 @@ def _site_text(lines: list[int], code: str | None, path: str | None = None) -> s
     return site
 
 
+def _reach_tags(h: Hit, show_depth: bool) -> str:
+    """How an external symbol was reached, as `_node_text` says it for the others."""
+    return (f" [{h.via}]" if h.via else "") + (f" (hop {h.depth})" if show_depth and h.depth > 1 else "")
+
+
 def _node_text(h: Hit, *, show_depth: bool, show_label: bool, show_test: bool) -> str:
     line = f"L{h.line}" if h.line is not None else "-"
     text = f"  {line}  {h.display()}"
@@ -453,13 +458,13 @@ def render(
 ) -> str:
     """The shared layout: `head` lines, then hits grouped by file in rank order until the budget
     runs out, then edges between the nodes shown, then external symbols on one line, then a
-    "+N more" tail naming where the rest are and how to narrow. `uncut` prints every hit: for a tool
-    with no `budget` argument, whose reader could not ask for the rest."""
+    "+N more" tail naming where the rest are and how to narrow. `uncut` prints every hit, the external
+    ones with their tags: for a tool with no `budget` argument, whose reader could not ask for the rest."""
     limit = math.inf if uncut else budget_chars(budget)
     out = list(head)
     used = sum(len(s) + 1 for s in out)
     project = sorted((h for h in hits if not h.external), key=_rank_key)
-    external = sorted((h for h in hits if h.external), key=lambda h: (h.depth, h.qualified))
+    external = sorted((h for h in hits if h.external), key=lambda h: (h.depth, h.qualified, h.id))
 
     kept: list[Hit] = []
     file_order: list[str] = []
@@ -516,7 +521,10 @@ def render(
                     out.append(f"  +{len(edge_lines) - len(block)} more callers' edges")
 
     if external:
-        names = list(dict.fromkeys(h.qualified for h in external))
+        # `httpx.get` and `requests.get` are both `get` where only the short name is kept: those show their id
+        alike = Counter(name for name, _id in {(h.qualified, h.id) for h in external})
+        names = list(dict.fromkeys((h.id if alike[h.qualified] > 1 else h.qualified)
+                                   + (_reach_tags(h, show_depth) if uncut else "") for h in external))
         room = max(0, limit - _TAIL_RESERVE - used - 20)
         shown_names: list[str] = []
         for n in names:
@@ -803,7 +811,7 @@ def related(graph, result: dict, *, direction: str, default_edges: bool,
         head.append(result["hint"])
     if calls_only and not default_edges and center.label not in (*gq.CALLABLE_LABELS, "Project"):
         head.append("(its own calls only -- leave `edge_types` blank to add those of its methods/functions)")
-    if result.get("truncated"):
+    if result.get("truncated") and not result.get("server_capped"):  # a higher limit would not help then: see the hint
         head.append(f"(walk stopped at limit={limit} nodes{' each way' if direction == 'both' else ''} "
                     "-- raise `limit` to see the rest)")
     if default_edges:

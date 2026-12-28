@@ -32,6 +32,7 @@ from auryn.core.graph_client import (
     _LIST_WARN,
     SHARED_EMBEDDING_LABEL,
     SHARED_NODE_LABEL,
+    CapWatch,
     first_semantic_label,
     read_cap,
     ro_rows_chunked,
@@ -1321,6 +1322,11 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
 _HOLDS = f"{_CONTAINS}|HAS_PROCEDURE|HAS_THEOREM|HAS_MODULE|HAS_SUBMODULE"
 _HELD = (f"MATCH (c:Entity {{id: $id}})-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
          "RETURN DISTINCT m.id, m.name, labels(m)")
+# Links to what a node is made of but doesn't answer for: a Go or Java build module's packages (most of a repository),
+# a Cargo package's crates, a C# solution's projects, and the packages and namespaces below one.
+_MADE_OF = {"HAS_PACKAGE": "packages", "HAS_SUBPACKAGE": "packages", "HAS_TARGET": "crates", "HAS_PROJECT": "projects",
+            "HAS_NAMESPACE": "namespaces", "HAS_SUBNAMESPACE": "namespaces"}
+_PARTS = f"MATCH (c:Entity {{id: $id}})-[r:{'|'.join(_MADE_OF)}]->() RETURN DISTINCT type(r)"
 # What a File is linked to itself, one query per kind of link.
 _FILE_HOLDS = (
     "MATCH (f:Entity {id: $id})-[:DEFINES]->(x:Entity) "
@@ -1344,10 +1350,9 @@ _HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..
                   "WHERE NOT ()-[:DEFINES|DECLARES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
                   "AND (coalesce(m.file_path, m.file) IS NULL OR coalesce(m.file_path, m.file) = $path) "
                   "RETURN DISTINCT m.id, m.name, labels(m)")
-# The most members one answer is made of. A crate or a root namespace can hold most of a repository: walking from
-# all of it is slow, and a server that caps a reply (RESULTSET_SIZE, 10,000 by default) would cut the list without
-# a word, so calls from the members it left out would look like calls from outside. Well below that cap, a cut
-# always shows.
+# The most members one answer is made of. A crate or a root namespace can hold most of a repository, and walking
+# from all of it is slow. A cut list is not used at all: calls from the members it left out would look like calls
+# from outside.
 _MAX_MEMBERS = 5_000
 # Languages where only a path ties some functions or methods to their File. The other readers link what they give a
 # path to its File as well (C, Lean, a SCIP import) or store no path, so a search by path would find nothing more.
@@ -1395,11 +1400,12 @@ def _kotlin_functions_unlinked(graph: Graph, file_id: str) -> bool:
                "AND NOT (x)-[:DEFINED_IN]->()", below=f"{project}/", top=f"{project}.")
 
 
-def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]] | None:
+def _members(graph: CapWatch, center: dict) -> tuple[dict[str, str], dict[str, str]] | None:
     """(callables, types) that `center` (a class, struct, interface, file, module, package...) holds, at any
-    depth, as {id: name}, or None when there are more than `_MAX_MEMBERS`. A type counts because it can be
-    called itself: a Python call to a class without an `__init__` of its own is a CALLS edge to the class. A
-    file holds what it defines, never what another file of its package does."""
+    depth, as {id: name}, or None when there are more than `_MAX_MEMBERS` or the server cut the list
+    (`graph.hit`). A type counts because it can be called itself: a Python call to a class without an `__init__`
+    of its own is a CALLS edge to the class. A file holds what it defines, never what another file of its package
+    does."""
     cut = False
 
     def read(query: str, **params) -> list[tuple]:
@@ -1425,10 +1431,12 @@ def _members(graph: Graph, center: dict) -> tuple[dict[str, str], dict[str, str]
     for mid, name, labels in rows:
         if mid != center["id"]:
             (callables if _is_callable(labels) else held_types)[str(mid)] = str(name or mid)
-    return None if cut or len(callables) + len(held_types) > _MAX_MEMBERS else (callables, held_types)
+    if cut or graph.hit or len(callables) + len(held_types) > _MAX_MEMBERS:
+        return None
+    return callables, held_types
 
 
-def _calls_of_all(graph: Graph, roots: dict[str, str], direction: str, max_depth: int, limit: int,
+def _calls_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str, max_depth: int, limit: int,
                   dispatched: Collection[str] | None = None) -> tuple[dict[str, dict], bool]:
     """The callers (`direction` "in") or callees ("out") of all `roots` ({id: name}) together, one level at a
     time: one query per level, or up to four when callers cross dispatch (two find the interface/base methods,
@@ -1454,7 +1462,8 @@ def _calls_of_all(graph: Graph, roots: dict[str, str], direction: str, max_depth
         for ids, across in ((frontier, False), (sorted(sources.keys() - set(frontier)), True)):
             for i in range(0, len(ids), _DISPATCH_CHUNK):
                 # At most the roots and the nodes already found come back again, so a full reply holds
-                # more than `limit` nodes and the check below stops the walk.
+                # more than `limit` nodes and the check below stops the walk. (One the server cut shorter is
+                # noted by the CapWatch.)
                 params = {"ids": ids[i:i + _DISPATCH_CHUNK], "cap": limit + len(found) + len(roots) + 1}
                 if direction == "in":
                     params["bases"] = sorted(bases) if across else []
@@ -1498,22 +1507,43 @@ def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, 
     together with those of everything it holds. `result` is `related`'s calls-only answer for the node;
     returns it with `related` widened to the callers (or callees) of its members, each record naming in
     `members` the ones it reaches ("in") or is reached from ("out"), and {id: is it callable} of the node
-    and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is. One
-    that holds more than `_MAX_MEMBERS` keeps its own calls, with a `hint` that says so, and so does a Project:
-    its packages are not among what it holds here, so calls from them would look like calls from outside."""
+    and its members. Calls between those are left out. A node that holds nothing keeps `result` as it is.
+
+    Some keep their own calls only, with a `hint` that says so: a node that holds more than `_MAX_MEMBERS`, and
+    one made of packages (a Project, a Go or Java build module). Those packages are not among what it holds
+    here, so calls from them would look like calls from outside.
+
+    When the server cuts replies and this connection can't lift that, `truncated` and `server_capped` are set."""
     center = result["center"]
     if (center.get("label") == "File" and str(center["id"]).startswith("kotlin://")
             and _kotlin_functions_unlinked(graph, str(center["id"]))):
         result = {**result, "hint": result.get("hint") or _KOTLIN_FILE_HINT}
-    is_project = center.get("label") == "Project"
-    members = None if is_project else _members(graph, center)
+
+    def with_hint(answer: dict, hint: str) -> dict:
+        return {**answer, "hint": "; ".join(filter(None, (answer.get("hint"), hint)))}
+
+    def own_calls_only(why: str, parts: str = "modules, files or classes") -> tuple[dict, dict[str, bool]]:
+        hint = f"{why}, so only its own calls are here -- ask for one of its {parts}"
+        return with_hint(result, hint), {center["id"]: False}
+
+    if center.get("label") == "Project":
+        return own_calls_only("it is a whole project")
+    below = {t for (t,) in graph.ro_query(_PARTS, {"id": center["id"]}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set}
+    reader = CapWatch(graph, read_cap(graph))
+    capped = (f"the server cuts a reply at {reader.cap} rows, and this connection can't lift that (set RESULTSET_SIZE "
+              "-1 on the server)")
+    members = ({}, {}) if "HAS_PACKAGE" in below else _members(reader, center)
     if members is None:
-        why = "it is a whole project" if is_project else f"it holds more than {_MAX_MEMBERS:,} functions and types"
-        hint = f"{why}, so only its own calls are here -- ask for one of its modules, files or classes"
-        return ({**result, "hint": "; ".join(filter(None, (result.get("hint"), hint)))}, {center["id"]: False})
+        if reader.hit:
+            result = {**result, "truncated": True, "server_capped": True}
+            return own_calls_only(f"{capped}; it may hold more functions and types than that")
+        return own_calls_only(f"it holds more than {_MAX_MEMBERS:,} functions and types")
     callables, types = members
     if not callables and not types:
-        return result, {center["id"]: False}
+        if not below:
+            return result, {center["id"]: False}
+        made_of = " and ".join(sorted({_MADE_OF[t] for t in below}))
+        return own_calls_only(f"it is made of {made_of}", f"{made_of}, files or classes")
     roots = {center["id"]: str(center.get("name") or center["id"]), **types, **callables}
     seen: dict[str, dict] = {}
     truncated = False
@@ -1521,7 +1551,7 @@ def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, 
         if direction not in (way, "both"):
             continue
         # `related` crosses dispatch for direction "in" alone; so does this
-        found, stopped = _calls_of_all(graph, roots, way, max_depth, limit, callables if direction == "in" else None)
+        found, stopped = _calls_of_all(reader, roots, way, max_depth, limit, callables if direction == "in" else None)
         truncated = truncated or stopped
         for nid, rec in found.items():
             prev = seen.setdefault(nid, rec)
@@ -1530,8 +1560,11 @@ def member_calls(graph: Graph, result: dict, *, direction: str, max_depth: int, 
                 prev["hop"] = min(prev["hop"], rec["hop"])
                 prev["members"].update(rec["members"])
     nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
-    return ({**result, "related": nodes, "total": len(nodes), "truncated": truncated,
-             "through_members": len(callables)}, {rid: rid in callables for rid in roots})
+    answer = {**result, "related": nodes, "total": len(nodes), "truncated": truncated,
+              "through_members": len(callables)}
+    if reader.hit:
+        answer = with_hint({**answer, "truncated": True, "server_capped": True}, f"{capped}: some calls may be missing here")
+    return answer, {rid: rid in callables for rid in roots}
 
 
 def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:

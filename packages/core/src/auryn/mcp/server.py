@@ -322,7 +322,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         }
 
     def _text(g, projects_before, fn, *args, **kwargs) -> str:
-        """A compact-text answer, with the deepening note (see _attach_deepening) as a last line."""
+        """A compact-text answer, with the deepening note (see _attach_deepening) as the last line or two."""
         try:
             with compact.collect_hit_ids() as hit_ids:
                 text = fn(*args, **kwargs)
@@ -330,8 +330,16 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(str(e)) from None
         note = _scoped_note(g, hit_ids, projects_before)
         if note is not None:
-            text += (f"\nnote: {', '.join(note['projects'])} still at 'fast' depth -- calls through dynamic "
-                     "dispatch may be missing until the deep pass lands; re-query to confirm.")
+            cannot = note.get("deep_unavailable", {})
+            waiting = [pid for pid in note["project_ids"] if pid not in cannot] if cannot else note["projects"]
+            missing = "calls through dynamic dispatch may be missing"
+            if waiting:
+                text += (f"\nnote: {', '.join(waiting)} still at 'fast' depth -- {missing} until the deep pass "
+                         "lands; re-query to confirm.")
+            if cannot:  # asking again would bring nothing new
+                why = "; ".join(f"{pid} ({' '.join(reason.split())})" for pid, reason in sorted(cannot.items()))
+                text += (f"\nnote: deep analysis could not run for {why} -- {missing} until that is fixed and the "
+                         "project is re-indexed; don't re-query for them.")
         return text
 
     def tool(annotations: ToolAnnotations, op: str, **tool_kwargs):
