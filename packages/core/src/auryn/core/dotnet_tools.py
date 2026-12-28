@@ -630,6 +630,39 @@ def read_junit(path: str) -> Outcomes | None:
     return out  # (a theory with a case skipped and one run is in both)
 
 
+_SKIP_DIRS = {"node_modules", "obj"}  # (and hidden folders: .git, .vs)
+
+
+def _app_framework(path: str) -> str | None:
+    """The target framework an application's `*.runtimeconfig.json` names (`runtimeOptions.tfm`)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            tfm = json.load(f).get("runtimeOptions", {}).get("tfm")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return tfm if isinstance(tfm, str) else None
+
+
+def app_folders(root: str, framework: str | None = None) -> list[str]:
+    """The output folders of every application the repository builds, a test project's or not: those
+    under a project's `bin/` holding a `*.runtimeconfig.json` (`bin/Debug/net8.0/`), of `framework`
+    when it is named (the file's own `tfm`; one that names none is kept). A test may start one as a
+    process of its own (a server, a second version of a service), which then runs the repository's
+    code from that folder's copies of its assemblies."""
+    out: set[str] = set()
+    for here, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        if "bin" in dirs and any(f.endswith((".csproj", ".vbproj", ".fsproj")) for f in files):
+            for sub, _, names in os.walk(os.path.join(here, "bin")):
+                configs = [os.path.join(sub, n) for n in names if n.endswith(".runtimeconfig.json")]
+                # (a runtimeconfig names the base framework: net8.0 for net8.0-windows)
+                if configs and (framework is None or any(_app_framework(c) in (framework.split("-")[0], None)
+                                                         for c in configs)):
+                    out.add(sub)
+            dirs.remove("bin")
+    return sorted(out)
+
+
 def project_assemblies(app_path: str) -> set[str]:
     """The assemblies (file names) a test application's projects build: the application's and those
     of its project references, by its `.deps.json` (libraries of type `project`)."""
