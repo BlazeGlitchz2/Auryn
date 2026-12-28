@@ -106,6 +106,15 @@ _DEPENDENCY_NAME = re.compile(
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
+# A CI service's own config, at the repository's root: read by the service that runs the jobs (a
+# workflow, a composite action, Dependabot's or Codecov's config), never by a test run -- unless a
+# test reads it as data, by its name.
+_CI_CONFIG = re.compile(
+    r"^\.github/(workflows|actions)/.+\.ya?ml$|^\.github/[^/]+\.ya?ml$"  # dependabot.yml, labeler.yml
+    r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/.+\.ya?ml$|^\.circleci/.+\.ya?ml$|^\.buildkite/.+\.ya?ml$"
+    r"|^\.travis\.ya?ml$|^appveyor\.ya?ml$|^azure-pipelines[^/]*\.ya?ml$|^bitbucket-pipelines\.ya?ml$"
+    r"|^\.?codecov\.ya?ml$",
+    re.IGNORECASE)
 # Files read by git, licensing and linters/formatters, never by a test run.
 _NON_CODE_NAME = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
@@ -4834,40 +4843,80 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return (path in tree and base not in _LOADED_UNMEASURED and not _DEPENDENCY_NAME.search(base)
                 and not _RUNNER_CONFIG.search(base))
 
-    named_in: dict[str, str] | None = None
-    source_texts: dict[str, str] | None = None  # the other Python files, for flag_untested
+    test_texts: list[str] | None = None  # the files of tests, for select_naming
 
     def flag_untested(path: str, fid: str | None = None) -> None:
         """Code of an `untested` file changed: flagged, and the tests whose files name it run -- a test
         may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
         naming it, the tests below the conftest."""
-        nonlocal named_in, source_texts
         node = fid or modules[path]
         if node not in sel.uncovered:
             sel.uncovered.append(node)
-        if named_in is None:
+        select_naming(path, f"names {path}, which no test runs", f"run code naming {path}, which no test runs")
+
+    def select_naming(path: str, why: str, why_reader: str, any_language: bool = False) -> None:
+        """The tests whose files name `path` (by its file name), with those below a conftest naming
+        it, and the tests running code of a file that names it: what may read it as data. Python's
+        files only, or with `any_language` every test file and every file of code."""
+        nonlocal test_texts
+        if test_texts is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= set(listed.by_file) if listed is not None else set()
             files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
-            named_in = {f: _read(source_root, f) or "" for f in sorted(files) if f.endswith(".py")}
+            test_texts = sorted(files)
+        wanted = (lambda f: True) if any_language else (lambda f: f.endswith(".py"))  # noqa: E731
+        named_in = [f for f in test_texts if wanted(f)]
         base = posixpath.basename(path)
-        hits = [f for f, text in named_in.items() if base in text]
+        hits = [f for f in named_in if base in text_of(f)]
         below = [posixpath.dirname(f) for f in hits if posixpath.basename(f) == "conftest.py"]
         files = set(hits) | {p for p in set(spans) | set(modules) | set(named_in)
                              if any(not d or p.startswith(d + "/") for d in below)}
-        sel.add([r for r in _tests_in_files(graph, spans, files, listed, project) if live(r) and _runnable(r, listed)],
-                f"names {path}, which no test runs")
+        sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, files, listed, project))
+                 if live(r) and _runnable(r, listed)], why)
         # ...and the tests running code of a file that names it: a helper may read it for them
-        # (`reader.read()` opening `schema.py`), and their own files never name it
-        if source_texts is None:
-            source_texts = {f: _read(source_root, f) or "" for f in sorted(set(spans) | set(modules))
-                            if f.endswith(".py") and f not in named_in}
-        readers = [f for f, text in source_texts.items() if f != path and base in text and measured(f)]
-        for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())], 500):
-            for tids in graph.ro_query(
-                    f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
-                    {"ids": rows}).result_set:
-                sel.add([r for r in tids[0] or () if live(r)], f"run code naming {path}, which no test runs")
+        # (`reader.read()` opening `schema.py`), and their own files never name it -- in a function,
+        # or in its module-level code (`TEXT = open("release.yml").read()`)
+        readers = [f for f in sorted(set(spans) | set(modules)) if wanted(f) and f != path
+                   and base in text_of(f) and measured(f)]
+        ids = [sp.id for f in readers for sp in spans.get(f, ())] + [modules[f] for f in readers if f in modules]
+        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                    "RETURN DISTINCT t.test_ids", ids):
+            sel.add([r for r in tids or () if live(r)], why_reader)
+        # what they compute may reach other tests: shared setup, code run once per process, and a
+        # module reading it as it loads (at import, before any test), whose users read the value
+        shared = shared_by(ids)
+        where = {x.id: f for f in readers for x in spans.get(f, ())} | {modules[f]: f for f in readers if f in modules}
+        loaded = {where[i] for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                                    "WHERE n._import_time = true RETURN n.id", ids) if i in where}
+        for f in readers:
+            if shared is not None and test_module(f):
+                # a test module's own code is credited to its own tests (selected above); a test
+                # module importing it may read what it computed as it loaded
+                shared = shared + live_importers(f)
+            elif shared is not None and f in loaded:
+                using = users_of_module(f)
+                shared = shared + using if using else None
+        if shared is None:
+            if path not in sel.run_all:
+                sel.run_all.append(path)
+        else:
+            sel.add([r for r in dict.fromkeys(shared) if live(r) and _runnable(r, listed)], why_reader)
+
+    texts: dict[str, str | None] = {}
+
+    def raw_text(f: str) -> str | None:
+        """The file's text, None when it can't be read."""
+        if f not in texts:
+            texts[f] = _read(source_root, f)
+        return texts[f]
+
+    def text_of(f: str) -> str:
+        return raw_text(f) or ""
+
+    def names_module(f: str, stem: str) -> bool:
+        """Whether file `f` names module `stem` as a word -- or can't be read, so may."""
+        text = raw_text(f)
+        return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
 
     def only_imports(path: str, lo: int, hi: int) -> bool:
         """Lines lo..hi only import (inert lines aside): judged on the diff's both sides for C."""
@@ -4895,6 +4944,111 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """The tests importing `path`, less those this change deletes: a deleted importer must
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
+
+    def users_of_module(path: str) -> list[str]:
+        """The tests that may read what a module defines: those whose files import it (directly or
+        through other files) or use a name it defines (a class, a function), and those running any
+        code of those files -- their module-level code or a function."""
+        mid = modules.get(path)
+        if not mid:
+            return []
+        # the files pointing at what it defines, and every file importing it or them
+        users = {f for (m, f) in graph.ro_query(
+            "MATCH (:Entity {id: $id})-[:HAS_TYPE|HAS_FUNCTION]->(s) MATCH (x)-[r]->(s) "
+            "WHERE NOT type(r) IN ['HAS_TYPE', 'HAS_FUNCTION', 'HAS_METHOD', 'DEFINES', 'CONTAINS'] "
+            "RETURN x.id, coalesce(x.path, x.file_path)", {"id": mid}).result_set if f and in_project(m, project)}
+        files = importing_files({path} | users) | users
+        files.discard(path)
+        out = _tests_in_files(graph, spans, files, listed, project) if files else []
+        ids = [s.id for f in files for s in spans.get(f, ())] + [modules[f] for f in files if f in modules]
+        out += [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                              "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+        shared = shared_by(ids)
+        if shared is None:
+            return []  # (none: every test)
+        return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
+
+    def shared_by(ids: list[str]) -> list[str] | None:
+        """The tests sharing what this code computes, beyond those its coverage names: every test of
+        the files a shared setup is credited to (`_order_scope`); None for code run once per process
+        that the order check flagged, whose coverage names only the first test (any test may read
+        it). Code merely run at import is no such flag: its readers are found by its users."""
+        if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
+                        "AND (n._import_time IS NULL OR n._order_check = true) RETURN n.id LIMIT 1", ids):
+            return None
+        out: list[str] = []
+        for _fid, scope in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
+                                        "RETURN n.id, n._order_scope", ids):
+            prefixes = tuple(f + "::" for f in scope)
+            out += [t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+            out += _tests_in_files(graph, spans, scope, listed, project)
+        return out
+
+    def importing_files(paths: set[str]) -> set[str]:
+        """The files importing any of `paths`, directly or through other files (up to _STATIC_DEPTH):
+        by an import of the module, or of its package naming it (`from pkg import mod`, or a
+        subpackage's `__init__.py` as `from pkg import sub`, under any
+        local name -- the edge keeps the local one, so the importer's text is checked for the
+        module's; one whose text can't be read counts)."""
+        def with_package(files: set[str]) -> set[str]:
+            """`files` and, for a package's __init__.py, every module under its folder: importing
+            one of them runs the __init__.py first."""
+            out = set(files)
+            for p in files:
+                if posixpath.basename(p) == "__init__.py":
+                    folder = posixpath.dirname(p)
+                    out |= {m for m in modules if m.startswith(folder + "/" if folder else "")}
+            return out
+
+        seen = with_package(set(paths))
+        frontier = set(seen)
+        for _ in range(_STATIC_DEPTH):
+            # a package's __init__.py re-exporting the module (`from . import mod as m`), which no
+            # edge shows
+            for p in list(frontier):
+                init = posixpath.join(posixpath.dirname(p), "__init__.py")
+                stem = posixpath.splitext(posixpath.basename(p))[0]
+                if (init != p and init in modules and init not in seen
+                        and names_module(init, stem)):
+                    grown = with_package({init}) - seen
+                    frontier |= grown
+                    seen |= grown
+            by_id = {modules[p]: p for p in frontier if p in modules}
+            if not by_id:
+                break
+            found = {f for (m, f) in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Entity {id: id}) "
+                                                  "RETURN DISTINCT x.id, coalesce(x.path, x.file_path)", list(by_id))
+                     if f and in_project(m, project)}
+            for mid_, m, f in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Package)-[:HAS_MODULE|HAS_SUBPACKAGE]->"
+                                           "(:Entity {id: id}) RETURN DISTINCT id, x.id, coalesce(x.path, x.file_path)",
+                                    list(by_id)):
+                stem = posixpath.splitext(posixpath.basename(by_id[mid_]))[0]
+                if stem == "__init__":  # a package: imported by its folder's name
+                    stem = posixpath.basename(posixpath.dirname(by_id[mid_]))
+                if f and in_project(m, project) and names_module(f, stem):
+                    found.add(f)
+            # `from mod import *` binds names but leaves no IMPORTS edge: by the importer's text
+            stars = star_importers()
+            for p in by_id.values():
+                stem = posixpath.splitext(posixpath.basename(p))[0]
+                if stem == "__init__":
+                    stem = posixpath.basename(posixpath.dirname(p))
+                pattern = re.compile(rf"^\s*from\s+[\w.]*\b{re.escape(stem)}\s+import\s*\*", re.MULTILINE)
+                found |= {f for f in stars if f != p and pattern.search(text_of(f))}
+            found = with_package(found)
+            frontier = found - seen
+            seen |= found
+        return seen - set(paths)
+
+    star_files: list[str] | None = None
+
+    def star_importers() -> list[str]:
+        """The Python files holding a `from ... import *`."""
+        nonlocal star_files
+        if star_files is None:
+            star = re.compile(r"\bimport\s*\*")
+            star_files = [f for f in sorted(set(spans) | set(modules)) if f.endswith(".py") and star.search(text_of(f))]
+        return star_files
 
     def recorded_tests_in(path: str) -> bool:
         """A test of `path` the recording knows: a test module, not one that only looks like it."""
@@ -5200,7 +5354,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for (tids,) in users:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
                 if not users:
-                    sel.run_all.append(path)
+                    # nothing of its own to run (dataclasses, constants): what uses it does -- the
+                    # tests importing it, and those running code of the files using it; with no
+                    # such file (loaded by name, a plugin), any test may
+                    using = users_of_module(path)
+                    sel.add(using, f"{path}:{outside[0][0]} outside any function, used by these tests' code")
+                    if not using:
+                        sel.run_all.append(path)
             if outside:
                 # (whole: a module's code runs once, under the first case that imports it -- the
                 # others read its values too)
@@ -5212,6 +5372,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
         if file_spans is None and path in test_files:  # selected as a whole above
+            continue
+        if (file_spans is None and _CI_CONFIG.search(path) and not _DEPENDENCY_NAME.search(posixpath.basename(path))
+                and not _is_submodule(source_root, path)):
+            # a CI service's own config (a workflow, Dependabot's): the service reads it, not a test
+            # run -- the tests naming it, which may read it as data, and not its folder's: code the
+            # tests run beside it (.github/scripts) doesn't load it, and above that is every test
+            select_naming(path, f"names {path}", f"run code naming {path}", any_language=True)
             continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
