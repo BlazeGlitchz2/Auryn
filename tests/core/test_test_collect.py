@@ -3225,6 +3225,8 @@ func B() int { return 2 }
 func C() int { return 3 }
 
 func Shared() int { return 4 }
+
+func After() int { return 5 }
 """
 
 _SUBTESTS_TEST = """package m
@@ -3243,11 +3245,13 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+var aRan, bRan bool
+
 func TestSuite(t *testing.T) {
 	Setup() // a suite's setup: every subtest needs it
-	t.Run("TestA", func(t *testing.T) { A(); Shared() })
+	t.Run("TestA", func(t *testing.T) { A(); Shared(); aRan = true })
 	t.Run("group", func(t *testing.T) {
-		t.Run("b case", func(t *testing.T) { B() })
+		t.Run("b case", func(t *testing.T) { B(); bRan = true })
 		t.Run("child", func(t *testing.T) {
 			cmd := exec.Command(os.Args[0])
 			cmd.Env = append(os.Environ(), "AS_TOOL=c")
@@ -3266,6 +3270,9 @@ func TestSuite(t *testing.T) {
 			t.Fatal("asked to")
 		}
 	})
+	if aRan && bRan {
+		After() // only when TestA and group both ran: in no subtest's run alone
+	}
 }
 
 func TestPlain(t *testing.T) { Shared() }
@@ -3296,10 +3303,12 @@ def test_go_subtests_are_recorded_apart(tmp_path):
     assert res.errors == [] and res.failed == []
     assert sorted(res.coverage) == [".::TestPlain", ".::TestSuite/TestA", ".::TestSuite/fails", ".::TestSuite/group",
                                     ".::TestSuite/par", ".::TestSuite/skipped"]
-    setup, a, b, c, shared = 5, 7, 9, 11, 13
+    setup, a, b, c, shared, after = 5, 7, 9, 11, 13, 15
     for rid in res.coverage:
         if rid.startswith(".::TestSuite/"):
             assert setup in _lines(res, rid), rid  # the suite's setup: every subtest's
+            # what only the whole run ran (code after the subtests that depends on two of them): every subtest's
+            assert after in _lines(res, rid), rid
     assert _lines(res, ".::TestSuite/TestA") >= {a, shared} and b not in _lines(res, ".::TestSuite/TestA")
     assert _lines(res, ".::TestSuite/group") >= {b, c} and a not in _lines(res, ".::TestSuite/group")  # c: its child
     assert c not in _lines(res, ".::TestSuite/TestA") and shared in _lines(res, ".::TestSuite/par")

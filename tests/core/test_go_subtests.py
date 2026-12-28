@@ -43,3 +43,24 @@ def test_first_level_subtests_are_read_off_the_run():
     assert go_subtests.first_level(out, "TestS") == ["A", "b_c#01"]
     assert go_subtests.ran(out, "TestS", "A") and not go_subtests.ran(out, "TestS", "B")
     assert go_subtests.run_pattern("TestS", "b_c#01") == "^TestS$/^b_c#01$"
+
+
+def test_a_package_in_a_nested_module_runs_from_it():
+    mods = {"sub/pkg": "sub", "sub": "sub", "a": "."}
+    assert go_subtests.run_args(["sub/pkg::TestX", "sub::TestY", "a::TestZ"], {}, module=mods.__getitem__) == [
+        ["./a", "-run", "^(TestZ)$"],
+        ["-C", "sub", ".", "-run", "^(TestY)$"],
+        ["-C", "sub", "./pkg", "-run", "^(TestX)$"]]
+
+
+def test_a_skip_list_too_long_to_pass_runs_the_test_whole():
+    recorded = {"p::TestS": [f"TestCase{i:04}" for i in range(400)]}
+    assert go_subtests.run_args(["p::TestS/TestCase0001"], recorded, limit=2000) == [["./p", "-run", "^(TestS)$"]]
+    args = go_subtests.run_args(["p::TestS/TestCase0001"], recorded, limit=30000)
+    assert args[0][3] == "-skip" and "^TestCase0002$" in args[0][4] and "^TestCase0001$" not in args[0][4]
+
+
+def test_another_runners_file_id_is_no_go_test():
+    for rid in ("tests/Foo.cs::TestSuite", "src/test/FooTest.java::TestX", "t/x.py::test_a", "a.test.ts::TestA"):
+        assert not test_impact.is_go_test_id(rid), rid
+    assert test_impact.is_go_test_id("pkg/v1.2::TestX") and test_impact.is_go_test_id(".::TestX")

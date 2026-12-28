@@ -192,15 +192,21 @@ _GO_TEST = re.compile(r"((?:(?!::)[^\n])*)::((?:Test|Fuzz|Example)\w*)")
 _GO_SUBTEST = re.compile(r"((?:(?!::)[^\n])*::(?:Test|Fuzz|Example)\w*)/(.+)", re.S)
 
 
+# the source files other runners' ids name before `::` (`tests/Foo.cs::TestSuite`): a Go id names a
+# package's folder
+_SOURCE_FILE = re.compile(r"\.(py|pyi|cs|fs|vb|java|kt|kts|scala|groovy|js|jsx|mjs|cjs|ts|tsx|mts|cts|rs|rb|php|"
+                          r"swift|c|cc|cpp|cxx|h|hpp|m|mm|go|jl|ex|exs|lua|sh|tcl|dart|zig)$", re.I)
+
+
 def is_go_test_id(rid: str) -> bool:
-    """`dir::TestX`: a Go test's runner id, without a subtest (a Python file's never is)."""
+    """`dir::TestX`: a Go test's runner id, without a subtest (another runner's `file.ext::TestX` never is)."""
     m = _GO_TEST.fullmatch(rid)
-    return m is not None and not m.group(1).endswith(".py")
+    return m is not None and not _SOURCE_FILE.search(m.group(1))
 
 
 def _go_subtest(rid: str) -> re.Match | None:
     m = _GO_SUBTEST.fullmatch(rid)
-    return m if m is not None and not m.group(1).split("::", 1)[0].endswith(".py") else None
+    return m if m is not None and not _SOURCE_FILE.search(m.group(1).split("::", 1)[0]) else None
 
 
 def bare_id(rid: str) -> str:

@@ -1626,10 +1626,21 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             full = _prefix(r.root, rid)
             by_sub = cases.get((pkg, name)) if f"{pkg}::{name}" not in whole_set else None
             if by_sub:  # recorded by its subtests: each is a case of the test, with its own outcome
-                for _job, sid, sprof, sok, _secs, schild, slost, sskipped, _out in by_sub:
-                    sid = _prefix(r.root, sid)
-                    if os.path.exists(sprof):
-                        out.coverage[sid] = coverage(sprof, schild)
+                # what the whole run ran that no subtest's run did (the test's code after its subtests,
+                # one subtest's effect on another) is every subtest's: a change there needs them all
+                rest = coverage(prof, child) if os.path.exists(prof) else {}
+                covs = {res[1]: coverage(res[2], res[5]) for res in by_sub if os.path.exists(res[2])}
+                for cov in covs.values():
+                    for p, ls in cov.items():
+                        if p in rest:
+                            rest[p] = rest[p] - ls
+                rest = {p: ls for p, ls in rest.items() if ls}
+                for _job, rid_, _prof, sok, _secs, _child, slost, sskipped, _out in by_sub:
+                    sid = _prefix(r.root, rid_)
+                    if rid_ in covs:
+                        cov = out.coverage[sid] = covs[rid_]
+                        for p, ls in rest.items():
+                            cov.setdefault(p, set()).update(ls)
                     elif sok:
                         raise ValueError(f"{sid} passed but wrote no coverage profile")
                     if not sok:

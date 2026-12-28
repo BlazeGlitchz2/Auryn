@@ -181,6 +181,12 @@ def _read_junit(path: str):
     return timing, sorted(failed), sorted(skipped)
 
 
+def _untimed_passes(path: str) -> set[str]:
+    """The ids of the test cases with no time, no failure and no skip: they passed."""
+    return {tc.get("name") or "" for tc in ET.parse(path).iter("testcase") if tc.get("time") is None
+            and tc.find("failure") is None and tc.find("error") is None and tc.find("skipped") is None}
+
+
 def _durations(timing: dict) -> dict[str, float]:
     out: dict[str, float] = {}
     for ran, times in timing.values():  # runner by runner, in their order, as a run updates them
@@ -258,7 +264,10 @@ def _collected(src: str, doc: dict, data) -> test_collect.Collected:
                                measured=list(doc.get("measured") or []), unmeasured=list(doc.get("unmeasured") or []),
                                unrecorded=list(doc.get("unrecorded") or []), skipped=list(doc.get("skipped") or []),
                                errors=list(doc.get("errors") or []), skipped_cases=skipped_cases)
-    c.passed_cases = {rid for _, times in timing.values() for rid, _ in times}
+    # a case that ran and neither failed nor skipped passed: timed (a pytest case), or not (a Go subtest,
+    # whose test is timed whole)
+    c.passed_cases = ({rid for _, times in timing.values() for rid, _ in times}
+                      | {r for r in _untimed_passes(os.path.join(src, JUNIT)) if r != test_impact.bare_id(r)})
     for rid in doc.get("no_lines") or []:
         c.coverage.setdefault(rid, {})
     # (a recording saved before #1240 has none: no file is known untested by its runners)

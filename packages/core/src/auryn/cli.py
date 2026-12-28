@@ -2472,7 +2472,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                # test classes no runner of the last whole recording listed: selected on every change
                "unrecorded_tests": test_impact.never_listed_tests(graph, project)}
         if any(test_impact.is_go_test_id(test_impact.bare_id(r)) for r in sel.tests) and not sel.run_all:
-            doc["go_args"] = _go_run_args(sel)
+            doc["go_args"] = _go_run_args(sel, root)
         if with_known:  # the runner ids (not their cases), and the whole graph's size
             doc.update(known_ids=sorted(units), failing_ids=sorted(failing),
                        graph_nodes=graph.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
@@ -2489,7 +2489,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             other = [r for r in ids if not test_impact.is_go_test_id(test_impact.bare_id(r))]
             if other:
                 click.echo(f"# {len(other)} selected tests are not Go tests, left out (e.g. {other[0]})", err=True)
-            for args in _go_run_args(sel):
+            for args in _go_run_args(sel, root):
                 click.echo("\t".join(args))
             ids = []
         for rid in ids:  # a name that isn't UTF-8 (lone surrogates) as its own bytes, for the runner to open
@@ -2652,15 +2652,26 @@ def _lagging_tests(root, graph, project, sel, diff, lag_from, old_rev, new_rev, 
     return kept, left_out, run_all, cases
 
 
-def _go_run_args(sel) -> list[list[str]]:
+def _go_run_args(sel, root) -> list[list[str]]:
     """The `go test` invocations that run the selection's Go tests (go_subtests.run_args): a test
-    selected by subtests runs whole minus the subtests the recording measured that it leaves out."""
+    selected by subtests runs whole minus the subtests the recording measured that it leaves out. A
+    package in a module below `root` runs from that module (`-C`)."""
+    import functools
+    import os
+
     from auryn.core import go_subtests, test_impact
+
+    @functools.cache
+    def module(pkg: str) -> str:  # the nearest folder at or above the package holding a go.mod
+        d = pkg
+        while d not in ("", ".") and not os.path.isfile(os.path.join(str(root), d, "go.mod")):
+            d = d.rpartition("/")[0]
+        return d or "."
 
     go = sorted(r for r in sel.tests if test_impact.is_go_test_id(test_impact.bare_id(r)))
     recorded = {b: [c for c in map(test_impact._case_of, ids) if c is not None]
                 for b, ids in sel.measured_cases.items() if test_impact.is_go_test_id(b)}
-    return go_subtests.run_args(go, recorded)
+    return go_subtests.run_args(go, recorded, module=module)
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:

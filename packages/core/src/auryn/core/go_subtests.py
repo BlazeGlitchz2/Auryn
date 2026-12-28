@@ -18,8 +18,10 @@ count as their first-level ancestor's.
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections import defaultdict
+from collections.abc import Callable
 
 _RUN_LINE = re.compile(r"^=== RUN\s+(\S+)", re.M)
 
@@ -66,14 +68,18 @@ def _anchored(name: str) -> str:
     return "/".join(f"^{quote_meta(part)}$" for part in name.split("/"))
 
 
-def run_args(selected: list[str], recorded: dict[str, list[str]], limit: int = 30000) -> list[list[str]]:
+def run_args(selected: list[str], recorded: dict[str, list[str]], limit: int = 30000,
+             module: Callable[[str], str] = lambda pkg: ".") -> list[list[str]]:
     """`go test` arguments that run the Go tests `selected` (runner ids `pkg::TestX` or
-    `pkg::TestX/Sub`), as few invocations as fit: per package, `./pkg -run <tests> [-skip <subtests>]`.
+    `pkg::TestX/Sub`), as few invocations as fit: per package, `./pkg -run <tests> [-skip <subtests>]`,
+    after `-C <module>` when the package is in a module below the repository's root (`module`: a
+    package's repository-relative folder -> its module's).
 
     A top-level test selected whole runs whole. One selected by subtests runs whole minus the
     subtests the recording measured (`recorded`: bare id -> its subtests' names) that the selection
     leaves out, by `-skip`: a subtest no recording saw (added since) still runs. An invocation's
-    patterns stay under `limit` characters (a command line's size); more go in more invocations."""
+    patterns stay under `limit` characters (a command line's size); more go in more invocations, and
+    a test whose `-skip` list alone would pass it runs whole."""
     by_pkg: dict[str, dict[str, set[str] | None]] = defaultdict(dict)
     for rid in selected:
         pkg, sep, name = rid.partition("::")
@@ -92,15 +98,19 @@ def run_args(selected: list[str], recorded: dict[str, list[str]], limit: int = 3
         for top, subs in sorted(by_pkg[pkg].items()):
             skips = [] if subs is None else [run_pattern(top, s) for s in
                                              _left_out(subs, recorded.get(f"{pkg}::{top}", []))]
-            cost = len(top) + sum(len(s) + 1 for s in skips) + 1
+            if sum(len(s) + 1 for s in skips) > limit // 2:
+                skips = []  # too many to name: run it whole
+            cost = len(quote_meta(top)) + sum(len(s) + 1 for s in skips) + 1
             if not groups or size + cost > limit:
                 groups.append(([], []))
                 size = 0
             groups[-1][0].append(quote_meta(top))
             groups[-1][1].extend(skips)
             size += cost
+        mod = module(pkg)
+        rel = pkg if mod == "." else posixpath.relpath(pkg, mod)
         for tops, skips in groups:
-            args = ["./" + pkg if pkg != "." else ".", "-run", f"^({'|'.join(tops)})$"]
+            args = ([] if mod == "." else ["-C", mod]) + ["./" + rel if rel != "." else ".", "-run", f"^({'|'.join(tops)})$"]
             if skips:
                 args += ["-skip", "|".join(skips)]
             out.append(args)

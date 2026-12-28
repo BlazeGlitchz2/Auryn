@@ -466,3 +466,21 @@ def test_import_time_code_a_fixture_also_runs_stays_every_tests(tmp_path):
     test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere, fixtures={ctx: ("f", {test})},
                                  listed=[test], promoted=promoted)
     assert {2, 3} <= everywhere["pkg/lib.py"] and promoted == {"pkg/lib.py": {3}}
+
+
+def test_a_go_subtest_one_shard_skipped_and_another_passed_ran(tmp_path):
+    """A Go subtest (`subtests = true`) is untimed (its test is timed whole): its pass still survives
+    saving, so a shard that skipped it doesn't keep it skipped after the merge."""
+    def shard(skipped):
+        rid = "p::TestS/TestA"
+        return test_collect.Collected(
+            listed=["p::TestS"], measured=["p::TestS"], coverage={rid: {"p/a.go": {3}}},
+            skipped_cases=[rid] if skipped else [], passed_cases=set() if skipped else {rid},
+            timing={"go": (["p::TestS"], [("p::TestS", 1.5)])})
+    for name, skipped in (("a", True), ("b", False)):
+        recording.save(str(tmp_path / name), recording.Saved(collected=shard(skipped), commit="1" * 40))
+    loaded = [recording.load(str(tmp_path / n)) for n in "ab"]
+    assert "p::TestS/TestA" in loaded[1].collected.passed_cases
+    assert "p::TestS/TestA" not in loaded[0].collected.passed_cases
+    merged = recording.merge(loaded)
+    assert merged.skipped_cases == [] and merged.durations == {"p::TestS": 1.5}
