@@ -69,6 +69,13 @@ def _program(which: str, root: str, folders: tuple[str, ...] = ()) -> str | None
     return found if found and not is_inside(found, root) else None
 
 
+def _path_outside(root: str) -> str:
+    """PATH without the folders inside the repo at `root`: an installer looks there for the programs it
+    starts (npm for `node`), and a yes to the installer is none to a program of the repo's."""
+    folders = (os.path.join(os.getcwd(), folder) for folder in os.environ.get("PATH", "").split(os.pathsep))
+    return os.pathsep.join(folder for folder in folders if not is_inside(folder, root))
+
+
 def _has_scip_go(root: str) -> bool:
     return bool(os.environ.get("AURYN_SCIP_GO") or _program("scip-go", root, go_bin_folders()))
 
@@ -109,6 +116,7 @@ TOOLS = (
 )
 
 _NOT_ITS_CODE = frozenset({"node_modules", "vendor", "dist", "build", "target", "testdata"})
+_BUILT_JAVASCRIPT = frozenset({"out", "coverage", ".next", ".nuxt", ".svelte-kit"})  # as auryn-typescript skips
 
 _MIN_SHARE = 0.1
 _MIN_FILES = 50
@@ -127,7 +135,10 @@ def missing(root: str | Path, file_filter: SourceFilter | None = None, commit: s
     files: Counter[str] = Counter()
     for rel in _file_names(root, file_filter, commit):
         package = plugins.PLUGIN_PACKAGES.get(PurePosixPath(rel).suffix)
-        if not package or skipped.intersection(rel.split("/")[:-1]) or not file_filter.allows(rel):
+        folders = rel.split("/")[:-1]
+        if not package or skipped.intersection(folders) or not file_filter.allows(rel):
+            continue
+        if package == "auryn-typescript" and _BUILT_JAVASCRIPT.intersection(folders):
             continue
         if generated.detection_enabled() and generated.is_generated(rel, b""):  # by its name alone
             continue
@@ -153,7 +164,8 @@ def install(tool: DeepTool, root: str | Path) -> str | None:
         return f"`{tool.install[0]}` is not on PATH"
     with tempfile.TemporaryDirectory() as empty:  # not the repo, whose own settings could change what is installed
         try:
-            code = subprocess.run([program, *tool.install[1:]], cwd=root if tool.in_repo else empty, check=False).returncode
+            code = subprocess.run([program, *tool.install[1:]], cwd=root if tool.in_repo else empty, check=False,
+                                  env={**os.environ, "PATH": _path_outside(root)}).returncode
         except OSError as e:
             return f"could not run `{tool.install[0]}`: {e}"
     if code:

@@ -104,6 +104,7 @@ def _missing(*args) -> list[str]:
     ({"app.py": 600, "web/view.ts": 50}, ["scip-typescript"]),  # a small share, and still a lot of code
     ({"app.py": 1, "vendor/lib/dep.go": 9, "node_modules/x/index.js": 9}, []),  # not its own code
     ({"app.py": 1, "third_party/dep.go": 60}, []),
+    ({"app.py": 1, "out/page.js": 60, "coverage/a.js": 60, ".next/b.js": 60}, []),
     ({"main.go": 1, "third_party/dep.py": 10}, ["scip-go"]),  # nor does it make the repo's own share small
 ])
 def test_missing_names_the_tools_of_the_repos_languages(tmp_path, files, names, git):
@@ -218,6 +219,22 @@ def test_install_runs_the_command_outside_the_repo_and_finds_the_tool(tmp_path, 
     command, folder = (tmp_path / "home" / "ran.txt").read_text().strip().split(" in ")
     assert f"go {command}" == GO and Path(folder).resolve() != repo
     assert deep_tools.missing(repo) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-ins are scripts")
+@pytest.mark.parametrize("entry", ["tools", "{repo}/tools"])
+def test_an_installer_starts_no_program_of_the_repo(tmp_path, machine, monkeypatch, entry):
+    """npm is a script that PATH finds `node` for, and PATH can reach into the repo."""
+    repo = _repo(tmp_path / "shop", {"app.ts": 1})
+    _program(repo / "tools" / "node", f"open({str(tmp_path / 'ran.txt')!r}, 'w')")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PATH", os.pathsep.join([entry.format(repo=repo), str(machine)]))
+    [tool] = deep_tools.missing(repo)
+    npm = machine / "npm"
+    npm.write_text("#!/usr/bin/env node\n")
+    npm.chmod(0o755)
+    assert "exit code 127" in deep_tools.install(tool, repo)  # env finds no node
+    assert not (tmp_path / "ran.txt").exists()
 
 
 def test_rustup_runs_in_the_repo(tmp_path, machine):
@@ -352,6 +369,19 @@ def test_an_ingest_that_fails_still_shows_the_command(tmp_path, ingest_dir):
     assert GO in ingest_dir(repo, failed=("python",))
 
 
+def test_after_a_clone_the_command_keeps_the_graph_that_was_built(tmp_path, monkeypatch, ingest_dir):
+    source = _repo(tmp_path / "source" / "shop", {"main.go": 1})
+    subprocess.run(["git", "add", "."], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.email=t@e", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "m"],
+                   cwd=source, check=True)
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    output = ingest_dir(source.as_uri(), "--project-name", "api", command="repo")
+    assert f"{GO}\nThen run:  auryn sync --deep inline " in output  # `sync` goes by the registration
+    [registered] = load_config().repos
+    assert (Path(registered.local_dir).name, registered.project_name) == ("shop", "api")
+
+
 def test_ingest_repo_asks_about_the_ref_it_ingests(tmp_path, machine, ingest_dir):
     repo = _repo(tmp_path / "shop", {"main.go": 1})
     _go(machine, tmp_path / "home")
@@ -424,7 +454,7 @@ def test_install_without_a_yes_shows_the_commands(tmp_path, machine, setup, args
     output = setup.run(*args, answer=answer)
     assert ("Install it now?" in output) is asked
     assert setup.events[0][1] is False and not (tmp_path / "home" / "ran.txt").exists()
-    assert f"For exact links, install scip-go:  {GO}\nThen run:  auryn ingest dir " in output
+    assert f"For exact links, install scip-go:  {GO}\nThen run:  auryn sync --deep inline " in output
 
 
 def test_install_that_indexes_nothing_asks_nothing(tmp_path, machine, setup):
@@ -446,6 +476,20 @@ def test_a_new_database_is_asked_about_as_the_repo_was_registered(tmp_path, mach
     _go(machine, tmp_path / "home")
     register_repo(RepoRegistration(local_dir=str(setup.repo), filters=(("exclude_suffixes", (".go",)),)))
     assert "scip-go" not in setup.run(answer="")
+
+
+@pytest.mark.parametrize("registered, args, asked", [
+    (None, ("--include-deps", "on"), True), (None, (), False),
+    (True, (), True), (False, ("--include-deps", "on"), False),  # the repo's own setting is the one its rebuild uses
+])
+def test_install_asks_about_dependencies_as_the_index_takes_them(tmp_path, machine, setup, registered, args, asked):
+    _go(machine, tmp_path / "home")
+    (setup.repo / "main0.go").rename(setup.repo / "app.py")
+    (setup.repo / "vendor").mkdir()
+    (setup.repo / "vendor" / "dep.go").write_text("")
+    if registered is not None:
+        register_repo(RepoRegistration(local_dir=str(setup.repo), include_deps=registered))
+    assert ("scip-go" in setup.run(*args, answer="y\nn\n")) is asked
 
 
 def test_install_in_a_linked_worktree_asks_about_the_folder_it_indexes(tmp_path, machine, setup, monkeypatch):

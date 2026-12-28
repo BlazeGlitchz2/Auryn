@@ -735,7 +735,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     adds Auryn's resync block to that repo's git hooks. Re-runnable."""
     import tomllib
 
-    from auryn.core import watcher
+    from auryn.core import dep_policy, watcher
     from auryn.core.app_config import (
         get_repo, load_config, set_git_info_enabled, set_ingest_deps, set_resync_trigger,
     )
@@ -782,9 +782,13 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     tools = []
     if index and plan is not None and (plan[0] == "index" or new_backend):
         # A resync of a graph that is in this database runs no deep pass: nothing to ask then. One into
-        # a new database does, on the registered folder and with the filters it was registered with.
+        # a new database does, on the registered folder and with the options it was registered with.
         registered = get_repo(plan[1])
-        tools = _missing_deep_tools(plan[1], registered.ingest_filters() if registered else None)
+        deps = registered.include_deps if registered else None
+        if deps is None and include_deps_global is not None and dep_policy.ENV not in os.environ:
+            deps = include_deps_global == "on"  # saved below, and in force by the time the index runs
+        with dep_policy.ingest_deps_override(deps):
+            tools = _missing_deep_tools(plan[1], registered.ingest_filters() if registered else None)
     wanted_tools = [] if yes or not tools else _ask_deep_tools(plan[1], tools)
     was_git_info_enabled = load_config().git_info_enabled
     if agents and os.environ.get("AURYN_HOME"):
@@ -859,8 +863,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         if state in ("ready", "building"):
             from auryn.core.plugins import _shell_command
 
+            # The graph is registered by then, so this one runs the deep pass on it: a plain `sync` has none.
             _echo_missing_deep_tools(plan[1], [t for t in tools if t not in installed],
-                                     f"Then run:  {_shell_command(['auryn', *plan[2]])}")
+                                     f"Then run:  {_shell_command(['auryn', 'sync', '--deep', 'inline', plan[1]])}")
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
                    "`auryn ingest dir PATH`, or let your agent do it on first use.")
@@ -3601,7 +3606,9 @@ def ingest_repo(
         failed = _echo_ingest_report(report, background_failures=bg["failed"])
         _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger,
                       filters=_filters)
-        _echo_missing_deep_tools(dest, tools, f"Then run:  {_shell_command(['auryn', 'ingest', 'dir', str(dest)])}")
+        # `sync` keeps the graph, the project name and the filters that were just registered.
+        _echo_missing_deep_tools(dest, tools,
+                                 f"Then run:  {_shell_command(['auryn', 'sync', '--deep', 'inline', str(dest)])}")
         if failed:
             raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
         return
