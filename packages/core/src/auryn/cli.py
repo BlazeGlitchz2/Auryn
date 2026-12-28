@@ -33,6 +33,7 @@ import click
 
 from auryn.core.graph_client import FalkorDBConfig, GraphWriter, connect, connect_client
 from auryn.core.logging_config import setup_logging
+from auryn.core.nudge_hook import AGENTS as HOOK_AGENTS
 from auryn.core.registry import discover_ingestors
 
 # A character the CLI prints in several messages (install summaries, progress output).
@@ -3757,7 +3758,7 @@ def hook_session_start(agent) -> None:
 
 
 @hook_group.command("pre-tool-use")
-@click.option("--agent", type=click.Choice(["codex", "copilot", "cursor"]), default=None,
+@click.option("--agent", type=click.Choice(HOOK_AGENTS), default=None,
               help="The agent running the hook, when it isn't Claude Code.")
 def hook_pre_tool_use(agent) -> None:
     """PreToolUse hook of Claude Code, Codex, Copilot and Cursor: on an agent's first Grep/Glob/grep/rg/find that names a symbol
