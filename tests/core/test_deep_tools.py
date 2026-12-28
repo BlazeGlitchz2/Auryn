@@ -184,9 +184,12 @@ def test_rustup_runs_in_the_repo(tmp_path, machine):
     """A component goes into one toolchain, and the repo may pin another one than the default."""
     repo = _repo(tmp_path / "shop", {"lib.rs": 1})
     ran = tmp_path / "ran.txt"
-    _program(machine / "rustup", f"import os, sys; open({str(ran)!r}, 'a').write(os.getcwd()); sys.exit(sys.argv[1] == 'which')")
+    _program(machine / "rustup", f"""
+import os, sys
+if sys.argv[1] == "which":
+    sys.exit(1)
+open({str(ran)!r}, "w").write(os.getcwd())""")
     [tool] = deep_tools.missing(repo)
-    ran.unlink()
     assert "not on PATH" in deep_tools.install(tool, repo)  # this stand-in installs nothing
     assert Path(ran.read_text()).resolve() == repo
 

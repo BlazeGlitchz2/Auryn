@@ -73,9 +73,12 @@ def _has_rust_analyzer(root: str) -> bool:
     rustup = shutil.which("rustup")
     if rustup:
         rustup = os.path.abspath(rustup)
-        try:  # in the repo: it may pin a toolchain. A look must not download that toolchain
-            got = subprocess.run([rustup, "which", "rust-analyzer"], cwd=root, capture_output=True, timeout=30,
-                                 check=False, env={**os.environ, "RUSTUP_AUTO_INSTALL": "0"})
+        # In the repo: it may pin a toolchain, and a look must not download that one. No stdin: an MCP
+        # server's is its client.
+        try:
+            got = subprocess.run([rustup, "which", "rust-analyzer"], cwd=root, stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=30, check=False,
+                                 env={**os.environ, "RUSTUP_AUTO_INSTALL": "0"})
             if got.returncode == 0:
                 return True
         except (OSError, subprocess.SubprocessError):
