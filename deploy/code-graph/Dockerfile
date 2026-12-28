@@ -9,7 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 # Auryn from this checkout, every plugin, at the versions uv.lock pins: the site runs the code it
 # was built from
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
-COPY pyproject.toml uv.lock README.md LICENSE /src/
+# hatch_build.py: the umbrella's metadata hook, which fills in its auryn-* pins. There is no .git in
+# the image, so every package builds at the fallback version 0.0.0.dev0 (see [tool.hatch.version]).
+COPY pyproject.toml uv.lock README.md LICENSE hatch_build.py /src/
 COPY packages /src/packages
 RUN cd /src && uv sync --frozen --no-dev --no-editable --python 3.12 \
     && uv pip install --python /opt/venv/bin/python gunicorn==23.0.0 && rm -rf /root/.cache
