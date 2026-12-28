@@ -1997,20 +1997,74 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                 if rel:
                     out[rel].update(range(int(m.group(2)), int(m.group(3)) + 1))
     elif kind == "lcov":
-        rel = None
-        for line in text.splitlines():
-            if line.startswith("SF:"):
-                rel = paths.rel(line[3:].strip())
-            elif line.startswith("DA:") and rel:
-                parts = line[3:].split(",")
-                if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
-                    try:
-                        out[rel].add(int(parts[0]))
-                    except ValueError:  # a malformed DA line: skip it, the record's other lines still count
-                        pass
-            elif line.startswith("end_of_record"):
-                rel = None
+        for _tn, rel, lines in _lcov_records(text.splitlines(), paths):
+            out[rel] |= lines
     return {k: v for k, v in out.items() if v}
+
+
+# v8-to-istanbul's stand-in function for a file the run never loaded (c8 --all, Vitest's
+# coverage.all): the record's lines are not executions -- the lines a `c8 ignore` comment covers
+# come out as hit, in every test's report
+_LCOV_UNLOADED = "(empty-report)"
+# the sources V8's coverage measures (c8, Vitest's default), whose reports count the line declaring a
+# function as run when its module loads; elsewhere (Python's nested `def`) that line runs in its
+# enclosing function, which is left to own it
+_V8_SOURCE = re.compile(r"\.(?:[cm]?[jt]sx?|vue|svelte)$")
+
+
+def _lcov_records(lines, paths: _RepoPaths):
+    """(test name, repo-relative path, executed lines) for each record of an LCOV file with any line
+    executed. A file outside the repository is dropped, and so is a file the run never loaded
+    (`_LCOV_UNLOADED`). In a JavaScript/TypeScript file (`_V8_SOURCE`), the line a function that never
+    ran starts on is not executed either, unless a function that ran starts there too: V8's coverage
+    (c8, Vitest) counts the line declaring a function as run when its module loads, which would
+    credit every function of an imported module to the test (as istanbul_lines leaves out)."""
+    tn, rel, hit, unloaded = "", None, set(), False
+    starts: dict[str, list[int]] = {}  # function name -> the lines its functions start on, in order
+    ran: dict[int, bool] = {}    # a line functions start on -> whether any of them ran
+
+    def record():
+        if not rel or unloaded:
+            return None
+        lines_hit = {ln for ln in hit if ran.get(ln, True)}
+        return (tn, rel, lines_hit) if lines_hit else None
+
+    for line in lines:
+        line = line.rstrip("\n")
+        if line.startswith("TN:"):
+            tn = line[3:].strip()
+        elif line.startswith("SF:"):
+            rel, hit, unloaded = paths.rel(line[3:].strip()), set(), False
+            starts, ran = {}, {}
+        elif line.startswith("FN:"):
+            # FN:<start>,<name>, or LCOV 2's FN:<start>,<end>,<name>
+            start, _, rest = line[3:].partition(",")
+            end, _, after = rest.partition(",")
+            name = after if after and end.strip().isdigit() else rest  # (a name may hold commas)
+            if start.strip().isdigit() and rel and _V8_SOURCE.search(rel):
+                starts.setdefault(name.strip(), []).append(int(start))
+        elif line.startswith("FNDA:"):
+            count, _, name = line[5:].partition(",")
+            name, count = name.strip(), count.strip()
+            if name == _LCOV_UNLOADED and count in ("0", "-"):
+                unloaded = True
+            if starts.get(name):  # (two functions of one name: their FNDA lines come in FN's order)
+                ln = starts[name].pop(0)
+                ran[ln] = ran.get(ln, False) or count not in ("0", "-", "")
+        elif line.startswith("DA:") and rel:
+            parts = line[3:].split(",")
+            if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
+                try:
+                    hit.add(int(parts[0]))
+                except ValueError:  # a malformed DA line: skip it, the record's other lines still count
+                    pass
+        elif line.startswith("end_of_record"):
+            if (got := record()) is not None:
+                yield got
+            tn, rel, hit, unloaded = "", None, set(), False  # each record names its own test
+            starts, ran = {}, {}
+    if (got := record()) is not None:  # a last record without its end_of_record
+        yield got
 
 
 def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -2086,21 +2140,29 @@ def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]
     say nothing about which test ran what."""
     paths = _RepoPaths(repo_root)
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    tn, rel, unnamed = "", None, 0
-    with open(path, encoding="utf-8", errors="replace") as fh:
+    unnamed = 0
+
+    def named(fh):
+        """The file's lines, streamed, counting the records without a test name and registering
+        every test named: one whose records ran nothing in the repository still ran (it replaces
+        the coverage a re-import had of it)."""
+        nonlocal unnamed
+        tn = ""
         for line in fh:
-            line = line.rstrip("\n")
             if line.startswith("TN:"):
                 tn = line[3:].strip()
             elif line.startswith("SF:"):
-                rel = paths.rel(line[3:].strip())
                 unnamed += not tn
-            elif line.startswith("DA:") and rel and tn:
-                parts = line[3:].split(",")
-                if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
-                    out[tn][rel].add(int(parts[0]))
+                if tn:
+                    out[tn]  # noqa: B018 -- registered, though nothing of it may count
             elif line.startswith("end_of_record"):
-                tn, rel = "", None  # each record names its own test
+                tn = ""
+            yield line
+
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for name, rel, hit in _lcov_records(named(fh), paths):
+            if name:
+                out[name][rel] |= hit
     if unnamed:  # even beside named ones: what an unnamed record ran would be missing from some test
         raise ValueError(f"{path}: {unnamed} LCOV records carry no test name (TN:); use a manifest instead")
     return {t: dict(v) for t, v in out.items()}
@@ -2730,6 +2792,16 @@ def _only_comments(root: str | None, path: str, lo: int, hi: int) -> bool:
         return False
     inert = inert_lines(path, _read(root, path)) or set()
     return all(k in inert for k in range(lo, hi + 1))
+
+
+def _holds_code(root: str | None, path: str, lo: int, hi: int) -> bool:
+    """Whether new-side lines lo..hi hold a line of code: not blank, not inert. Without the source,
+    not known: they may be only the blank lines between two functions."""
+    lines = _new_lines(root, path, lo, hi)
+    if lines is None:
+        return False
+    inert = inert_lines(path, _read(root, path)) or set()
+    return any(line.strip() and lo + k not in inert for k, line in enumerate(lines))
 
 
 def _python_import_lines(text: str) -> set[int] | None:
@@ -4897,6 +4969,31 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not _is_doc(path) and (not importing or untested(path)):  # a process -- unless its own tests run
                 unreached.append((None, path, bool(importing)))
 
+    # a JavaScript lockfile whose root workspace's dependencies moved (a single-package repository,
+    # a bump of shared tooling): the tests loading a file that imports a moved package -- when every
+    # file naming one is code the tests load
+    deps_moved: dict[str, tuple[set[str], list[str], str]] = {}  # lockfile -> (other workspaces, users, why)
+    inventory: list[str] | None = None  # every file of the new side, read once
+    if old_root is not None:
+        changed = dict(changed)
+        for path in [p for p in changed if posixpath.basename(p) in lockfiles.LOCKFILES]:
+            moved = lockfiles.affected_dependencies(path, _read(old_root, path), _read(source_root, path))
+            if not moved or not moved.get(""):
+                continue
+            base = posixpath.dirname(path)
+            if inventory is None:
+                inventory = _file_inventory(source_root, repo, sides)
+            users = _dependency_users(graph, sorted(moved[""]), base, source_root, inventory or None, modules,
+                                      project, lambda f: measured(f) or test_module(f) or looks_like_test_file(f))
+            if users is None:  # a package no loaded code imports (a tool, a build step's): everything
+                continue
+            names = ", ".join(sorted(moved[""])[:3]) + (", ..." if len(moved[""]) > 3 else "")
+            deps_moved[path] = ({w for w in moved if w}, users, f"{path}: {names} moved")
+            manifest = posixpath.join(base, "package.json") if base else "package.json"
+            if manifest in changed and _only_dependencies_changed(_read(old_root, manifest),
+                                                                  _read(source_root, manifest)):
+                del changed[manifest]  # the lockfile says what its new versions moved
+
     for path, why in _build_time_changes(changed, source_root, repo, sides).items():
         sel.run_all.append(f"{path} ({why})")
 
@@ -5045,7 +5142,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
-                    ws = lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path))
+                    if path in deps_moved:  # its root's moved dependencies: the tests loading their users
+                        ws, users, why = deps_moved[path]
+                        _select_files(graph, sel, spans, modules, users, listed, project, why, path)
+                    else:
+                        ws = lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path))
                     if ws is not None and "" not in ws:
                         base = os.path.dirname(path)
                         for w in sorted(ws):
@@ -5078,7 +5179,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
-            for lo, hi in ([] if hit else not_own([(lo, hi)])):
+            # (a hunk through a function can hold code outside every function too: a class's
+            # header renamed above the methods it keeps, a constant beside a new function)
+            parts = [p for p in _outside_spans(lo, hi, file_spans) if _holds_code(source_root, path, *p)] \
+                if hit else [(lo, hi)]
+            for lo, hi in not_own(parts):
                 if _only_comments(source_root, path, lo, hi):
                     continue
                 # imports a change to this file's functions needs: those functions' tests are selected
@@ -5296,20 +5401,122 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     return finish()
 
 
-def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
-                      listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
-    """A workspace's dependencies moved: its own tests, and every test that runs its code -- as for
-    a change to all of that code, including what runs once per process or is shared setup."""
-    inside = lambda p: p.startswith(folder + "/")  # noqa: E731
+_DECLARATION_FILE = re.compile(r"\.d\.[mc]?ts$")
+_DEPENDENCY_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+
+
+def _only_dependencies_changed(old: str | None, new: str | None) -> bool:
+    """Two versions of a package.json that differ only in the versions their dependency sections ask
+    for, or the packages they list: what that installs is the lockfile's to say."""
+    try:
+        a, b = json.loads(old or ""), json.loads(new or "")
+    except ValueError:
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    rest = lambda d: {k: v for k, v in d.items() if k not in _DEPENDENCY_SECTIONS}  # noqa: E731
+    return rest(a) == rest(b)
+
+
+_JS_SOURCE = re.compile(r"\.[cm]?[jt]sx?$")
+# configuration whose values need no quotes: YAML, TOML, INI, and the dot-files tools read (.mocharc,
+# .npmrc, .babelrc), which may be any of those
+_UNQUOTED_CONFIG = re.compile(r"\.(?:ya?ml|toml|ini|cfg|conf)$|^\.[\w.-]+$")
+
+
+def _file_inventory(source_root, repo: str | None, sides) -> list[str]:
+    """Every file of the diff's new side: a checkout's (git's list, else its folders less
+    node_modules), or the revision's when the new side is read from git. Empty: unknown."""
+    if isinstance(source_root, str) and os.path.isdir(source_root):
+        found = _repo_files(source_root, None)
+        if found:
+            return found
+        out = []
+        for dirpath, dirnames, filenames in os.walk(source_root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules")]
+            rel = os.path.relpath(dirpath, source_root).replace(os.sep, "/")
+            out += [f if rel == "." else f"{rel}/{f}" for f in filenames]
+        return out
+    if repo and sides is not None:
+        return _repo_files(repo, sides.new)
+    return []
+
+
+def _dependency_users(graph, names: list[str], base: str, source_root, files: list[str] | None,
+                      modules: dict[str, str], project: str | None, loaded) -> list[str] | None:
+    """The files (under the lockfile's folder `base`) that use the packages `names`: import them
+    (`IMPORTS`), or name them in quotes in their text -- `require()`, `import()`, a plugin a file passes
+    to a tool, which are no `IMPORTS` edges. `files` is the repository's every file, so that a use
+    outside the graph's code is seen too. None when one of them can't be followed so: used by no
+    file; by one no test loads (`loaded`: a build script); by a runner's config, which every test of
+    its folder runs under; or by a file that is not code the graph has (a JSON or YAML config, a
+    `.vue` component, `package.json`'s scripts). A TypeScript declaration file (`.d.ts`) never runs:
+    it needs no test. Documentation and lint/format configuration don't count."""
+    if files is None:
+        return None
+    by_id = {m: p for p, m in modules.items() if in_project(m, project)}
+    under = (lambda f: f.startswith(base + "/")) if base else (lambda f: True)  # noqa: E731
+    users: dict[str, set[str]] = {n: set() for n in names}
+    for name in names:
+        users[name] |= {by_id[m] for (m,) in _rows(
+            graph, "UNWIND $ids AS s MATCH (m)-[:IMPORTS]->(x) WHERE x.id = s OR "
+                   "(s ENDS WITH '/' AND x.id STARTS WITH s) RETURN DISTINCT m.id",
+            [f"extern://typescript/{name}", f"extern://typescript/{name}/"]) if m in by_id}
+    alt = "|".join(re.escape(n) for n in names)
+    quoted = re.compile(r"""["'`](""" + alt + r""")(?:/[^"'`\s]*)?["'`]""")
+    word = re.compile(r"(?<![\w@.-])(" + alt + r")(?![\w-])")  # (after a `/` too: node_modules/jest/bin)
+    for f in files:
+        base_name = posixpath.basename(f)
+        if (not under(f) or "node_modules/" in f or base_name in lockfiles.LOCKFILES or _is_doc(f)):
+            continue
+        text = _read(source_root, f)
+        if text is None:  # can't be read: a use there can't be ruled out, unless it's no file (a submodule)
+            if isinstance(source_root, str) and not os.path.isfile(os.path.join(source_root, f)):
+                continue
+            return None
+        if _UNQUOTED_CONFIG.search(base_name) and word.search(text):  # YAML/TOML/rc: names go unquoted
+            return None
+        if base_name == "package.json":  # its dependency lists are the lockfile's; anything else is a use
+            try:
+                rest = {k: v for k, v in json.loads(text).items() if k not in _DEPENDENCY_SECTIONS}
+            except (ValueError, AttributeError):
+                return None
+            if word.search(json.dumps(rest)):
+                return None
+            continue
+        hits = {m.group(1) for m in quoted.finditer(text)}
+        if not hits:
+            continue
+        if f not in modules or not _JS_SOURCE.search(f):  # a config, a component: not code the graph has
+            return None
+        for n in hits:
+            users[n].add(f)
+    out: set[str] = set()
+    for name in names:
+        found = {f for f in users[name] if under(f)}
+        if not found:
+            return None
+        found = {f for f in found if not _DECLARATION_FILE.search(f)}  # types only: never runs
+        if any(_RUNNER_CONFIG.search(posixpath.basename(f)) for f in found) or not all(loaded(f) for f in found):
+            return None
+        out |= found
+    return sorted(out)
+
+
+def _select_files(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], files: list[str],
+                  listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
+    """What these files run changed (the packages they use moved, see _select_workspace): their own
+    tests, and every test that runs or loads their code, including what runs once per process or is
+    shared setup."""
+    inside = set(files)
     for tids in _marked(graph, project):
-        sel.add([r for r in tids if inside(r) or r.startswith(folder + "::")], why)
-    files = sorted({p for p in spans if inside(p)} | {p for p in modules if inside(p)})
+        sel.add([r for r in tids if r.split("::", 1)[0] in inside], why)
     sel.add(_tests_in_files(graph, spans, files, listed, project), why)
     # its test files that are tests as a whole (Jest, Vitest) though coverage hasn't marked them yet
     sel.add([p for p in files if looks_like_test_file(p) and (listed is None or not listed.covers(p))], why)
     if listed is not None:
-        sel.add(sorted({rid for f, rids in listed.by_file.items() if inside(f) for rid in rids}), why)
-    ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
+        sel.add(sorted({rid for f, rids in listed.by_file.items() if f in inside for rid in rids}), why)
+    ids = [s.id for p in files for s in spans.get(p, ())] + [modules[p] for p in files if p in modules]
     if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true RETURN n.id LIMIT 1", ids):
         if lockfile not in sel.run_all:  # run once per process: its coverage names only the first test
             sel.run_all.append(lockfile)
@@ -5321,6 +5528,18 @@ def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modul
     for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                 "RETURN DISTINCT t.test_ids", ids):
         sel.add(tids, why)
+
+
+def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
+                      listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
+    """A workspace's dependencies moved: its own tests, and every test that runs its code -- as for
+    a change to all of that code, including what runs once per process or is shared setup."""
+    inside = lambda p: p.startswith(folder + "/")  # noqa: E731
+    for tids in _marked(graph, project):
+        sel.add([r for r in tids if inside(r) or r.startswith(folder + "::")], why)
+    files = sorted({p for p in spans if inside(p)} | {p for p in modules if inside(p)}
+                   | ({f for f in listed.by_file if inside(f)} if listed is not None else set()))
+    _select_files(graph, sel, spans, modules, files, listed, project, why, lockfile)
 
 
 def fold_cases(sel: Selection) -> Selection:

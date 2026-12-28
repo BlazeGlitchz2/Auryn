@@ -476,7 +476,11 @@ Runs the whole test suite with each test's coverage recorded apart, then ingests
 normally runs (its dependencies installed), on the commit the graph is at. Runners come from
 `.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
-`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+`go.mod`; each package's test binary built once, each test run alone; a test that starts its own
+test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
+in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
+it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
+platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
 `package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
@@ -486,7 +490,22 @@ coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/co
 file's Module node is the test, and the code a file runs as it loads (a module of constants) is
 covered through its own Module node: a change there selects the test files that loaded it. A
 changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
-`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+`__tests__/`). A Jest run that records no coverage for any test file that passed stops the recording
+with an error. That is a setup where Jest's coverage doesn't reach the tests: a custom `runner`
+(`jest-light-runner` runs native ESM without Jest's instrumentation) or a `transform` that skips
+babel-jest. **Jest without its coverage:** record each test file under c8 (Node's own V8 coverage,
+written as LCOV) with a command runner:
+
+```toml
+[[runner]]
+name = "jest"
+kind = "command"
+list = "npx jest --listTests"            # absolute paths: read as repository-relative test files
+run = "npx c8 -r lcovonly -o {coverage_out}.d --temp-directory {coverage_out}.t npx jest --ci --runTestsByPath {id}; s=$?; mv {coverage_out}.d/lcov.info {coverage_out}; exit $s"
+format = "lcov"
+```
+
+**Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
 the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
 engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
 test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of
