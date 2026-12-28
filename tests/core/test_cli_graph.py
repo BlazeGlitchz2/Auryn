@@ -1435,3 +1435,44 @@ def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, 
         assert out["tests"] == {"tests/caf\udce9.tcl": ["new test file (tests/*.tcl)"]}, (quote_path, out)
         assert tests_for(cafe).stdout_bytes == b"tests/caf\xe9.tcl\n"  # the runner's list: the name's own bytes
         selected({b"src/na\xefve.py": b"def f():\n    return 1\n"})  # not a test: still an answer
+
+
+def test_tests_for_selects_go_subtests_and_runs_them(monkeypatch, graph, tmp_path):
+    """A go runner's `subtests = true` records each subtest as a case of its test: a change only some
+    subtests ran selects those, run by `--go-args` as the test minus the recorded subtests left out (a
+    subtest added since still runs); a change to the code every subtest carries (the suite's setup)
+    selects the test whole."""
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.23\n")
+    (root / "lib.go").write_text("package m\n\nfunc Setup() int {\n\treturn 0\n}\n\nfunc A() int {\n\treturn 1\n}\n\n"
+                                 "func B() int {\n\treturn 2\n}\n")
+    (root / "lib_test.go").write_text('package m\n\nimport "testing"\n\nfunc TestSuite(t *testing.T) {\n\tSetup()\n'
+                                      '\tt.Run("TestA", func(t *testing.T) { A() })\n'
+                                      '\tt.Run("TestB", func(t *testing.T) { B() })\n}\n\n'
+                                      'func TestPlain(t *testing.T) { B() }\n')
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestSuite/TestA": {"lib.go": {4, 8}}, ".::TestSuite/TestB": {"lib.go": {4, 12}},
+                                        ".::TestPlain": {"lib.go": {12}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def select(old, new):
+        (root / "lib.go").write_text((root / "lib.go").read_text().replace(old, new))
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"])
+        assert res.exit_code == 0, res.output
+        args = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--go-args"])
+        repo.git.checkout("lib.go")
+        out = json.loads(res.stdout)
+        return sorted(out["tests"]), out, [line.split("\t") for line in args.stdout.splitlines()]
+
+    tests, out, args = select("return 1", "return 5")
+    assert tests == [".::TestSuite/TestA"] and out["selected_tests"] == 1 and out["known_tests"] == 3
+    assert args == out["go_args"] == [[".", "-run", "^(TestSuite)$", "-skip", "^TestSuite$/^TestB$"]]
+    tests, out, args = select("return 2", "return 6")
+    assert tests == [".::TestPlain", ".::TestSuite/TestB"]
+    assert args == [[".", "-run", "^(TestPlain|TestSuite)$", "-skip", "^TestSuite$/^TestA$"]]
+    tests, out, args = select("return 0", "return 7")
+    assert tests == [".::TestSuite"] and args == [[".", "-run", "^(TestSuite)$"]] and out["selected_tests"] == 2

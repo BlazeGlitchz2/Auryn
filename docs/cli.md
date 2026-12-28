@@ -465,7 +465,8 @@ configuration or a top-level `conftest.py`; one run with per-test contexts), **G
 test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
 in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
 it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
-platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
+platform) runs on every change until a recording sees it run; with `subtests = true` in `.auryn/tests.toml`, each first-level subtest is recorded apart -- see
+*Go subtests* below), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
 `package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
@@ -660,6 +661,29 @@ runs itself, and not its folder's other tests. A deleted one selects nothing in 
 reported in `removed_tests`). Nothing is run to find them, and it touches no other runner's tests.
 Read like `always`.
 
+**Go subtests.** A Go test function is the smallest unit `go test -list` names, and a testify suite
+is one: a suite that starts a server for its methods covers most of the code, so any change selects
+it whole. A go runner with `subtests = true` records each first-level subtest (`t.Run`, a testify
+suite's methods) apart, as a parameter case of its test (`dir::TestSuite/TestMethod`):
+
+```toml
+[[runner]]
+name = "go"
+kind = "go"
+subtests = true
+```
+
+Each test runs once as before, which shows its subtests, then each first-level subtest runs alone in a
+process of its own (`-test.run '^TestSuite$/^TestMethod$'`). Its coverage is all that process ran:
+package init, `TestMain`, the suite's setup and the server it starts, and the subtest with its own
+subtests (which count as it). So a change to the setup selects every subtest, and a change only some
+subtests run selects those. One process per subtest, rather than counter snapshots around each subtest
+in one process: code a suite runs once and shares (a pool that starts a server on first use) runs
+inside whichever subtest asked first, and the others depend on it without running it. The recording
+takes a process start (and the suite's setup) per subtest. A subtest whose name changes from run to run
+(a time, a random value) doesn't run alone: its test is recorded whole, with a warning. Run the
+selection with `tests-for --go-args`: a plain `go test -run '^(A|B)$'` can't take subtest ids.
+
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
@@ -779,6 +803,22 @@ inherits a test method), a test-named helper is ordinary code, and a listed test
 the graph (a framework whose tests are not named functions) runs when its file changes. Without it,
 tests are recognised by their names and files. An id the runner's list does not have is left out (`not_listed` in
 `--json`): the runner would refuse it.
+
+`--go-args` prints, instead of ids, the `go test` arguments that run the selected Go tests: one
+invocation per line, per package, its arguments tab-separated (`--json` holds them as `go_args`). A test
+recorded by subtests (`subtests = true`) and selected by some of them runs whole minus the recorded
+subtests the change doesn't need, so a subtest added since still runs:
+
+```bash
+auryn tests-for --merge-base origin/main --go-args > /tmp/go-args && rc=0 || rc=$?
+if [ "$rc" -eq 3 ]; then go test ./...                  # the change needs every test
+elif [ "$rc" -ne 0 ]; then exit "$rc"
+else while IFS=$'\t' read -r -a args; do go test "${args[@]}" || fail=1; done < /tmp/go-args; exit "${fail:-0}"
+fi
+```
+
+A line reads `./svc/x  -run  ^(TestA|TestSuite)$  -skip  ^TestSuite$/^TestOther$`. Names are matched
+literally, each level anchored.
 
 A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
 (`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and

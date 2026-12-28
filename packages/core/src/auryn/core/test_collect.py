@@ -13,7 +13,8 @@ detected from build files:
     each test runs alone (`-test.run '^Name$'`), in parallel. A process the test starts from its own
     test binary (a TestMain that runs main()) writes its coverage to $GOCOVERDIR as it exits, and
     that counts as the test's; one it kills first leaves the test unrecorded. A skipped test is
-    unmeasured;
+    unmeasured. With `subtests = true`, each first-level subtest then runs alone too, recorded as a
+    case of its test (go_subtests);
   * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
     once with `-C instrument-coverage` (in their own target folder), each test runs alone
     (`--exact`), and its profile is exported as LCOV;
@@ -43,7 +44,7 @@ detected from build files:
 
 `kind = "pytest" | "go" | "cargo" | "jest" | "vitest" | "maven" | "gradle"` entries take `root`,
 `jobs`, `timeout`, `env`, and `command` to replace the tool (`"uv run python"`, `"cargo +1.85"`,
-`"npx jest"`, `"./mvnw -Pci"`, `"./gradlew -p app"`).
+`"npx jest"`, `"./mvnw -Pci"`, `"./gradlew -p app"`); `go` ones `subtests = true` too.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import glob
+import itertools
 import functools
 import json
 import os
@@ -70,8 +72,8 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import (auryn_select, child_coverage, coverage_reader, dotnet_tools, junit_tools, source_compile,
-                        test_impact)
+from auryn.core import (auryn_select, child_coverage, coverage_reader, dotnet_tools, go_subtests, junit_tools,
+                        source_compile, test_impact)
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -104,6 +106,9 @@ class Runner:
     # dotnet runners: the target framework to build and run, for test projects that build for several
     # (`<TargetFrameworks>net10.0;net11.0</TargetFrameworks>`): `dotnet build -f` / `dotnet test -f`
     framework: str | None = None
+    # go runners: record each first-level subtest (`t.Run`, a testify suite's methods) apart, alone in
+    # a process of its own (go_subtests), so a selection runs only the subtests a change needs
+    subtests: bool = False
 
     def describe(self) -> str:
         where = self.root or "."
@@ -175,10 +180,10 @@ def _family_times(listed: list[str], measured) -> dict[str, float]:
     module built into a library and a binary): each run is counted.)"""
     want: dict[str, int] = defaultdict(int)
     for rid in listed:
-        want[test_impact._PARAMS.sub("", rid)] += 1
+        want[test_impact.bare_id(rid)] += 1
     got: dict[str, list[float]] = defaultdict(list)
     for rid, secs in (measured.items() if isinstance(measured, dict) else measured):
-        got[test_impact._PARAMS.sub("", rid)].append(secs)
+        got[test_impact.bare_id(rid)].append(secs)
     return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
 
@@ -315,6 +320,8 @@ def runners(repo_root: str) -> list[Runner]:
                 raise ValueError(f"{CONFIG}: runner {i}: a command runner needs `list` and `run`")
             if kind == "dotnet" and not r.get("projects"):
                 raise ValueError(f"{CONFIG}: runner {i}: a dotnet runner needs `projects`, its test projects")
+            if r.get("subtests") is not None and (kind != "go" or not isinstance(r["subtests"], bool)):
+                raise ValueError(f"{CONFIG}: runner {i}: `subtests` is true or false, for a go runner")
             out.append(Runner(name=r.get("name", f"{kind}{i}"), kind=kind, root=r.get("root", "").strip("/"),
                               command=r.get("command"), list=r.get("list"), run=r.get("run"),
                               format=r.get("format", "lcov"), jobs=int(r.get("jobs", 0)),
@@ -324,7 +331,7 @@ def runners(repo_root: str) -> list[Runner]:
                               args=r.get("args"), build=bool(r.get("build", True)),
                               query=_query(r.get("query"), i),
                               framework=str(r["framework"]).strip() if r.get("framework") else None,
-                              why=CONFIG))
+                              subtests=bool(r.get("subtests", False)), why=CONFIG))
         return out
     return detect(repo_root)
 
@@ -623,8 +630,11 @@ def _parallel(fn, items: list, jobs: int, log=None, what: str = "tests") -> list
         return list(pool.map(run, items))
 
 
-# A runner id without its parameter case: the selection plugin's rule (`tests/[one]/test_x.py::test_x[1]`)
-_bare_id = auryn_select.bare
+def _bare_id(rid: str) -> str:
+    """A runner id without its parameter case: the selection plugin's rule
+    (`tests/[one]/test_x.py::test_x[1]`); a Go subtest's, its test's (`dir::TestX/Sub` -> `dir::TestX`)."""
+    bare = test_impact.bare_id(rid)
+    return bare if bare != rid and test_impact.is_go_test_id(bare) else auryn_select.bare(rid)
 
 
 def _wanted(tests: set[str] | None):
@@ -1249,8 +1259,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # or another test run in its place (a collection hook), the rest never ran. Parameter cases
         # by count: their ids may differ from one process to the next (built from sets, reprs).
         reported = _junit_cases(junit)
-        bare = {(c, test_impact._PARAMS.sub("", n)) for c, n in reported}
-        missing = [i for i in ids if _junit_key(test_impact._PARAMS.sub("", i)) not in bare]
+        bare = {(c, test_impact.bare_id(n)) for c, n in reported}
+        missing = [i for i in ids if _junit_key(test_impact.bare_id(i)) not in bare]
         if not missing and len(reported) < len(ids):
             missing = [i for i in ids if _junit_key(i) not in reported] or ids
         if missing:
@@ -1265,7 +1275,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
-        ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
+        ran_bare = {test_impact.bare_id(k) for k in cov}
         for u in unmeasured:  # skipped before a context of its own: still recorded, to be marked
             if u not in ran_bare:
                 cov[u] = {}
@@ -1354,7 +1364,7 @@ def _junit_skipped(path: str, cwd: str) -> tuple[list[str], list[str]]:
         failed = case.find("failure") is not None or case.find("error") is not None
         not_run = skip is not None and (skip.get("type") != "pytest.xfail"
                                         or (skip.get("message") or "").startswith("[NOTRUN]"))
-        outcome[test_impact._PARAMS.sub("", rid)].add(not_run and not failed)
+        outcome[test_impact.bare_id(rid)].add(not_run and not failed)
     return (sorted(rid for rid, skips in outcome.items() if skips == {True}),
             sorted(rid for rid, skips in outcome.items() if False in skips))
 
@@ -1368,7 +1378,7 @@ def _junit_skipped_cases(path: str, cwd: str) -> list[str]:
     for case in ET.parse(path).iter("testcase"):
         rid = _junit_module_id(case, cwd)
         skip = case.find("skipped")
-        if rid is None or rid == test_impact._PARAMS.sub("", rid) or skip is None:
+        if rid is None or rid == test_impact.bare_id(rid) or skip is None:
             continue
         if case.find("failure") is None and case.find("error") is None and (
                 skip.get("type") != "pytest.xfail" or (skip.get("message") or "").startswith("[NOTRUN]")):
@@ -1521,7 +1531,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     listing = go + ["test", "-list", ".", "./..."]
     out.commands.append(shlex.join(listing))
     out.commands.append(shlex.join(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", "<pkg>.test", "./<pkg>"])
-                        + "; <pkg>.test -test.run '^Name$' -test.coverprofile=<file>  # per test")
+                        + "; <pkg>.test -test.run '^Name$' -test.coverprofile=<file>  # per test"
+                        + ("; <pkg>.test -test.run '^Name$/^Sub$' ...  # per first-level subtest" if r.subtests else ""))
     if dry:
         return
     env = _env(r)
@@ -1544,12 +1555,14 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
 
         index = {job: i for i, job in enumerate(jobs)}
+        order = itertools.count(len(jobs))  # the folders of the subtests' runs, after the tests'
 
         def one(job):
-            pkg, name = job
+            pkg, name, sub = job
             # its own folder: two packages whose names differ only in what \W folds (a-b, a_b)
             # with a test of the same name must not share a relauncher or a profile
-            base = os.path.join(tmp, f"t{index[job]}", f"{re.sub(r'\W', '_', pkg)}.{name}")
+            folder = f"t{index[(pkg, name)]}" if sub is None else f"t{next(order)}"
+            base = os.path.join(tmp, folder, f"{re.sub(r'\W', '_', pkg)}.{name}")
             os.makedirs(os.path.dirname(base), exist_ok=True)
             prof, covdir, tally = base + ".cov", base + ".covdir", base + ".started"
             os.makedirs(covdir, exist_ok=True)
@@ -1557,15 +1570,19 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # again as the program under test) writes its coverage there as it exits
             env = _env(r, {"GOCOVERDIR": covdir})
             relaunch = _go_relauncher(bins[pkg], tally, base + ".bin")
+            pattern = f"^{re.escape(name)}$" if sub is None else go_subtests.run_pattern(name, sub)
+            full = name if sub is None else f"{name}/{sub}"
             start = time.monotonic()
+            output = ""
             try:
-                res = _sh([relaunch or bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
+                res = _sh([relaunch or bins[pkg], "-test.run", pattern, "-test.count=1", "-test.v",
                            f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), env, r.timeout,
                           executable=bins[pkg])
                 ok = res.returncode == 0
+                output = res.stdout
                 # passed, not skipped (`t.Skip`: exit 0 too) -- only then is the time the test's
-                passed = ok and _go_passed(name, res.stdout)
-                skipped = ok and _go_skipped(name, res.stdout)
+                passed = ok and _go_passed(full, res.stdout)
+                skipped = ok and _go_skipped(full, res.stdout)
             except subprocess.TimeoutExpired:
                 ok = passed = skipped = False
             secs = time.monotonic() - start if passed and not skipped else None
@@ -1573,28 +1590,73 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             exited, child, readable = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
             # a child killed before it exited (SIGKILL) wrote nothing, and counters go can't read
             # are no better: what it ran is unknown
-            return f"{pkg}::{name}", prof, ok, secs, child, bool(started - exited) or not readable, skipped
+            return job, f"{pkg}::{full}", prof, ok, secs, child, bool(started - exited) or not readable, skipped, output
+
+        runs = _parallel(one, [(pkg, name, None) for pkg, name in jobs], r.jobs, log)
+        # `subtests`: each first-level subtest the run started, alone in a process of its own (its
+        # setup with it), recorded as a case of its test (go_subtests)
+        subs = [(pkg, name, s) for (pkg, name, _), *_rest, output in runs if r.subtests
+                for s in go_subtests.first_level(output, name)]
+        whole: list[str] = []  # tests recorded whole after all: a subtest didn't run alone
+        cases: dict[tuple[str, str], list] = defaultdict(list)
+        if subs:
+            log(f"  running their {len(subs)} subtests, each alone")
+            for res in _parallel(one, subs, r.jobs, log, what="subtests"):
+                (pkg, name, sub), output = res[0], res[-1]
+                cases[(pkg, name)].append(res)
+                if not go_subtests.ran(output, name, sub) and res[3]:  # a name that changes run to run
+                    whole.append(f"{pkg}::{name}")
+        if whole:
+            log(f"  WARNING: {r.name}: {len(set(whole))} tests are recorded whole, not by subtest (a subtest "
+                f"named differently each run doesn't run alone), e.g. {sorted(set(whole))[0]}")
+        whole_set = set(whole)
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
         measured: dict[str, float] = {}
-        for rid, prof, ok, secs, child, lost, skipped in _parallel(one, jobs, r.jobs, log):
+
+        def coverage(prof, child) -> dict[str, set[int]]:
+            cov = test_impact.read_coverage_file(prof, paths)
+            if child:  # what the processes it started ran is the test's too
+                for p, ls in test_impact.read_coverage_file(child, paths).items():
+                    cov.setdefault(p, set()).update(ls)
+            return {_prefix(r.root, p): ls for p, ls in cov.items()}
+
+        for (pkg, name, _), rid, prof, ok, secs, child, lost, skipped, _output in runs:
             full = _prefix(r.root, rid)
-            if os.path.exists(prof):
-                cov = test_impact.read_coverage_file(prof, paths)
-                if child:  # what the processes it started ran is the test's too
-                    for p, ls in test_impact.read_coverage_file(child, paths).items():
-                        cov.setdefault(p, set()).update(ls)
-                out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+            by_sub = cases.get((pkg, name)) if f"{pkg}::{name}" not in whole_set else None
+            if by_sub:  # recorded by its subtests: each is a case of the test, with its own outcome
+                for _job, sid, sprof, sok, _secs, schild, slost, sskipped, _out in by_sub:
+                    sid = _prefix(r.root, sid)
+                    if os.path.exists(sprof):
+                        out.coverage[sid] = coverage(sprof, schild)
+                    elif sok:
+                        raise ValueError(f"{sid} passed but wrote no coverage profile")
+                    if not sok:
+                        out.coverage.setdefault(sid, {})
+                        out.failed.append(sid)
+                    if slost:
+                        out.unrecorded.append(sid)
+                    if sskipped:
+                        out.skipped_cases.append(sid)
+                    elif sok:
+                        out.passed_cases.add(sid)
+                if secs is not None:
+                    measured[full] = secs
+            elif os.path.exists(prof):
+                out.coverage[full] = coverage(prof, child)
                 if secs is not None:  # its own run of the package's test binary, passed
                     measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
             if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
-                out.coverage.setdefault(full, {})
-                out.failed.append(full)
+                if not by_sub:
+                    out.coverage.setdefault(full, {})
+                    out.failed.append(full)
+                elif not any(not res[3] for res in by_sub):  # failed outside every subtest alone: whole
+                    out.failed.append(full)
                 failed += 1
-            if lost:  # with a profile of its own or not (one that ran out of time)
+            if lost and not by_sub:  # with a profile of its own or not (one that ran out of time)
                 out.unrecorded.append(full)
             # skipped here (`t.Skip`: a flag, a platform, a missing service): what it tests never
             # ran, and it may run in a CI job that has them -- it runs on every change until a

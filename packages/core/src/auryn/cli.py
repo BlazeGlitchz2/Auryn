@@ -2192,10 +2192,15 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "tests they select, those whose changed code can reach this change's code run too "
                    "(over CALLS, or by name), and their lockfiles and workflows never ask for every test. "
                    "Default: the change counts from the coverage's commit, the base's changes with it.")
+@click.option("--go-args", "go_args", is_flag=True, default=False,
+              help="Print, instead of test ids, the `go test` arguments that run the selected Go tests: one "
+                   "invocation per line, its arguments tab-separated (`./pkg -run <tests> [-skip <subtests>]`). "
+                   "A test recorded by subtests (a go runner's `subtests = true`) runs only the subtests the "
+                   "change needs, and any subtest no recording saw. With --json, `go_args` holds them.")
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, with_known, pytest_plugin, own_changes, project, host, port, username, password,
+              test_list_format, with_known, pytest_plugin, own_changes, go_args, project, host, port, username, password,
               ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
@@ -2438,7 +2443,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 if failed:  # by id: a sibling class of an inherited test that failed passed
                     failing.update(test_impact.failing_ids(ids, fids))
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
-                    units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
+                    units[rid] = ([test_impact.with_case(rid, c) for c in kept]
+                               if (by_case or test_impact.is_go_test_id(rid)) and kept and len(ids) == 1 else [rid])
         known = sum(len(u) for u in units.values())
         if sel.run_all:
             selected = known
@@ -2465,6 +2471,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,
                # test classes no runner of the last whole recording listed: selected on every change
                "unrecorded_tests": test_impact.never_listed_tests(graph, project)}
+        if any(test_impact.is_go_test_id(test_impact.bare_id(r)) for r in sel.tests) and not sel.run_all:
+            doc["go_args"] = _go_run_args(sel)
         if with_known:  # the runner ids (not their cases), and the whole graph's size
             doc.update(known_ids=sorted(units), failing_ids=sorted(failing),
                        graph_nodes=graph.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
@@ -2477,6 +2485,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             raise SystemExit(3)
         from auryn.core.source_filter import is_storable_path
 
+        if go_args:
+            other = [r for r in ids if not test_impact.is_go_test_id(test_impact.bare_id(r))]
+            if other:
+                click.echo(f"# {len(other)} selected tests are not Go tests, left out (e.g. {other[0]})", err=True)
+            for args in _go_run_args(sel):
+                click.echo("\t".join(args))
+            ids = []
         for rid in ids:  # a name that isn't UTF-8 (lone surrogates) as its own bytes, for the runner to open
             click.echo(rid if is_storable_path(rid) else rid.encode("utf-8", "surrogateescape"))
         for fid in sel.uncovered:
@@ -2637,6 +2652,17 @@ def _lagging_tests(root, graph, project, sel, diff, lag_from, old_rev, new_rev, 
     return kept, left_out, run_all, cases
 
 
+def _go_run_args(sel) -> list[list[str]]:
+    """The `go test` invocations that run the selection's Go tests (go_subtests.run_args): a test
+    selected by subtests runs whole minus the subtests the recording measured that it leaves out."""
+    from auryn.core import go_subtests, test_impact
+
+    go = sorted(r for r in sel.tests if test_impact.is_go_test_id(test_impact.bare_id(r)))
+    recorded = {b: [c for c in map(test_impact._case_of, ids) if c is not None]
+                for b, ids in sel.measured_cases.items() if test_impact.is_go_test_id(b)}
+    return go_subtests.run_args(go, recorded)
+
+
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
     """`tests-for --json`'s "selected_tests": what the selection runs, counted as `known_tests` is
     -- a test by its cases when selected by case, a file, class or folder by the known tests in
@@ -2648,8 +2674,8 @@ def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
     for rid in selected:
         if rid in units:
             out.update(units[rid])
-        elif test_impact._PARAMS.sub("", rid) in units:  # a case: of a test counted whole, the test
-            whole = test_impact._PARAMS.sub("", rid)
+        elif test_impact.bare_id(rid) in units:  # a case: of a test counted whole, the test
+            whole = test_impact.bare_id(rid)
             out.add(whole if units[whole] == [whole] else rid)
         else:
             inside = [u for b, us in units.items() if b.startswith((rid + "::", rid + "/")) for u in us]
@@ -2688,11 +2714,11 @@ def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str
     for ids, s in rows:
         secs.update(test_impact.test_seconds(ids, s))
     if listed is not None:
-        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        runnable = {test_impact.bare_id(rid) for rid in listed}
         secs = {rid: v for rid, v in secs.items() if rid in runnable}
     if sel.run_all:
         return dict(sorted(secs.items()))
-    chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
+    chosen = {test_impact.bare_id(rid) for rid in sel.tests}
     # a Python file selected as a whole (its tests' ids unclear) runs every test of it: their
     # times summed under the file, and not also each on its own -- unless the file is a test of its
     # own with its own time (a command runner's script), kept as recorded
@@ -2721,7 +2747,7 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
     for ids, s in rows:
         secs.update(test_impact.test_seconds(ids, s))
     if listed is not None:
-        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        runnable = {test_impact.bare_id(rid) for rid in listed}
         secs = {rid: v for rid, v in secs.items() if rid in runnable}
     chosen: dict[str, float] = {}
     if sel.run_all:
@@ -2730,8 +2756,8 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
         def cases(ids):  # bare id -> its parameter cases among `ids`
             out: dict[str, set[str]] = {}
             for rid in ids:
-                if test_impact._PARAMS.sub("", rid) != rid:
-                    out.setdefault(test_impact._PARAMS.sub("", rid), set()).add(rid)
+                if test_impact.bare_id(rid) != rid:
+                    out.setdefault(test_impact.bare_id(rid), set()).add(rid)
             return out
         picked, known_cases = cases(sel.tests), cases(listed or ())
         for rid, s in list(secs.items()):

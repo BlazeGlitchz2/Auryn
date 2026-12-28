@@ -3210,3 +3210,115 @@ def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
     assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
     assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
     assert rel("net9.0-windows") == ["src/Svc/bin/Release/net9.0"]  # its runtimeconfig names net9.0
+
+
+_SUBTESTS_LIB = """package m
+
+var ready bool
+
+func Setup() { ready = true }
+
+func A() int { return 1 }
+
+func B() int { return 2 }
+
+func C() int { return 3 }
+
+func Shared() int { return 4 }
+"""
+
+_SUBTESTS_TEST = """package m
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AS_TOOL") == "c" {
+		C() // the program under test, started by a subtest
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func TestSuite(t *testing.T) {
+	Setup() // a suite's setup: every subtest needs it
+	t.Run("TestA", func(t *testing.T) { A(); Shared() })
+	t.Run("group", func(t *testing.T) {
+		t.Run("b case", func(t *testing.T) { B() })
+		t.Run("child", func(t *testing.T) {
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(), "AS_TOOL=c")
+			if err := cmd.Run(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("par", func(t *testing.T) {
+		t.Parallel()
+		Shared()
+	})
+	t.Run("skipped", func(t *testing.T) { t.Skip("not here") })
+	t.Run("fails", func(t *testing.T) {
+		if os.Getenv("FAIL_SUB") != "" {
+			t.Fatal("asked to")
+		}
+	})
+}
+
+func TestPlain(t *testing.T) { Shared() }
+"""
+
+
+def _go_subtests_repo(root, env=""):
+    _write(root, {
+        "go.mod": "module example.com/m\n\ngo 1.23\n",
+        "lib.go": _SUBTESTS_LIB,
+        "lib_test.go": _SUBTESTS_TEST,
+        ".auryn/tests.toml": '[[runner]]\nname = "go"\nkind = "go"\nsubtests = true\n' + env,
+    })
+
+
+def _lines(res, rid):
+    return set(res.coverage[rid].get("lib.go", set()))
+
+
+@pytest.mark.skipif(not shutil.which("go") or not shutil.which("bash") or os.name == "nt",
+                    reason="needs go and bash")
+def test_go_subtests_are_recorded_apart(tmp_path):
+    """`subtests = true`: each first-level subtest runs alone, in a process of its own, as a parameter
+    case of its test (`TestX/Sub`): it carries the test's setup (every subtest's: a change there selects
+    them all), its own code and its own subtests'. A child process a subtest starts is that subtest's."""
+    _go_subtests_repo(tmp_path)
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.failed == []
+    assert sorted(res.coverage) == [".::TestPlain", ".::TestSuite/TestA", ".::TestSuite/fails", ".::TestSuite/group",
+                                    ".::TestSuite/par", ".::TestSuite/skipped"]
+    setup, a, b, c, shared = 5, 7, 9, 11, 13
+    for rid in res.coverage:
+        if rid.startswith(".::TestSuite/"):
+            assert setup in _lines(res, rid), rid  # the suite's setup: every subtest's
+    assert _lines(res, ".::TestSuite/TestA") >= {a, shared} and b not in _lines(res, ".::TestSuite/TestA")
+    assert _lines(res, ".::TestSuite/group") >= {b, c} and a not in _lines(res, ".::TestSuite/group")  # c: its child
+    assert c not in _lines(res, ".::TestSuite/TestA") and shared in _lines(res, ".::TestSuite/par")
+    assert _lines(res, ".::TestPlain") == {shared}
+    assert res.skipped_cases == [".::TestSuite/skipped"] and ".::TestSuite/TestA" in res.passed_cases
+    assert sorted(res.measured) == [".::TestPlain", ".::TestSuite"] and res.unrecorded == []
+
+
+@pytest.mark.skipif(not shutil.which("go") or not shutil.which("bash") or os.name == "nt",
+                    reason="needs go and bash")
+def test_go_a_failing_subtest_fails_alone(tmp_path):
+    """The lowest subtest that failed is the failure (its parents fail with it): the others keep their
+    coverage."""
+    _go_subtests_repo(tmp_path, 'env = { FAIL_SUB = "1" }\n')
+    res = test_collect.collect(str(tmp_path))
+    assert res.failed == [".::TestSuite/fails"] and ".::TestSuite/TestA" in res.coverage
+
+
+def test_go_subtests_needs_a_go_runner(tmp_path):
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "cargo"\nsubtests = true\n'})
+    with pytest.raises(ValueError, match="subtests"):
+        test_collect.runners(str(tmp_path))
