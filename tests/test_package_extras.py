@@ -3,15 +3,17 @@
 - `pip install falkordb-auryn` installs the core and every plugin.
 - `pip install "auryn-core[python,http]"` installs the core and only the plugins named.
 - Extras on the umbrella are only the heavy optional parts.
-- Every auryn-* pin is `==` one version, so release.yml can stamp them (lockstep). A package's own
-  version is not in these files: it comes from git (see tests/core/test_version.py), and every
-  build pins to the version it is built at (hatch_build.py).
+- Every auryn-* pin is `==` (lockstep). The number in these files is a placeholder: a package's
+  version comes from git (see tests/core/test_version.py), every build pins to the version it is
+  built at (hatch_build.py), and release.yml checks the built files (check_dist.py).
 """
 
 import importlib.util
 import re
-import shutil
+import subprocess
+import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,28 +150,33 @@ def test_no_plugin_requires_the_umbrella():
         assert "falkordb-auryn" not in {_name(r) for r in requirements}
 
 
-def test_stamp_version_rewrites_the_pins(tmp_path):
-    shutil.copy(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
-    for path in (ROOT / "packages").glob("*/pyproject.toml"):
-        (tmp_path / "packages" / path.parent.name).mkdir(parents=True)
-        shutil.copy(path, tmp_path / "packages" / path.parent.name / "pyproject.toml")
-    spec = importlib.util.spec_from_file_location("stamp_version", ROOT / ".github/scripts/stamp_version.py")
+def _wheel(folder: Path, name: str, version: str, *requires: str) -> None:
+    lines = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}", *(f"Requires-Dist: {r}" for r in requires)]
+    stem = f"{name.replace('-', '_')}-{version}"
+    with zipfile.ZipFile(folder / f"{stem}-py3-none-any.whl", "w") as z:
+        z.writestr(f"{stem}.dist-info/METADATA", "\n".join(lines) + "\n")
+
+
+def test_check_dist_finds_a_wrong_version_and_a_wrong_pin(tmp_path):
+    spec = importlib.util.spec_from_file_location("check_dist", ROOT / ".github/scripts/check_dist.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    assert module.problems("0.4.0", tmp_path)  # nothing built is a failure too
 
-    files = module.stamp("9.8.7", tmp_path)
+    # A pre-release tag is normalized by the build; a plugin's bare `auryn-core` carries no pin.
+    _wheel(tmp_path, "auryn-core", "0.4.0rc1", "click>=8", 'auryn-python==0.4.0rc1; extra == "python"')
+    _wheel(tmp_path, "auryn-python", "0.4.0rc1", "auryn-core")
+    assert module.problems("0.4.0-rc.1", tmp_path) == []
 
-    assert len(files) == len(_members()) + 1
-    for f in files:
-        project = _project(f)
-        requirements = project.get("dependencies", []) + [
-            r for rs in project.get("optional-dependencies", {}).values() for r in rs
-        ]
-        for r in requirements:  # read with tomllib, not the stamp's own pattern (it once missed auryn-k8s)
-            if _name(r).startswith("auryn-") and "==" in r:
-                assert r.endswith("==9.8.7"), (f, r)
-    umbrella = _project(tmp_path / "pyproject.toml")
-    assert "auryn-python==9.8.7" in umbrella["dependencies"]
-    core = _project(tmp_path / "packages/core/pyproject.toml")
-    assert core["optional-dependencies"]["python"] == ["auryn-python==9.8.7"]
-    assert core["optional-dependencies"]["oracle-live"] == ["auryn-oracle[live]==9.8.7"]
+    _wheel(tmp_path, "auryn-go", "0.0.0.dev0", "auryn-core")
+    _wheel(tmp_path, "falkordb-auryn", "0.4.0rc1", "auryn-core==0.4.0rc1", "auryn-sql[all]==0.1.0")
+    found = module.problems("0.4.0-rc.1", tmp_path)
+    assert len(found) == 2
+    assert "auryn_go" in found[0] and "0.0.0.dev0" in found[0]
+    assert "falkordb_auryn" in found[1] and "auryn-sql[all]==0.1.0" in found[1]
+
+    # As release.yml runs it: a process of its own, failing the job.
+    script = ROOT / ".github/scripts/check_dist.py"
+    run = subprocess.run([sys.executable, script, "0.4.0-rc.1", tmp_path], capture_output=True, text=True)
+    assert run.returncode == 1
+    assert run.stdout.splitlines() == [f"::error::{problem}" for problem in found], run.stderr

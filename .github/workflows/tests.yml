@@ -148,7 +148,7 @@ jobs:
           - "auryn-core[cuda]"          # a plugin that pulls another (auryn-cpp)
           - "auryn-core[all]"           # the same as falkordb-auryn[all]
     env:
-      LOCAL_VERSION: "0.0.0.dev0"
+      LOCAL_VERSION: "0.0.0.dev1"   # not the 0.0.0.dev0 fallback, so a package that fell back shows
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -163,14 +163,15 @@ jobs:
 
       - name: Build every package at a local-only version
         env:
-          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ env.LOCAL_VERSION }}   # the packages' own version (hatch-vcs)
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ env.LOCAL_VERSION }}   # as release.yml sets it
         run: |
-          python .github/scripts/stamp_version.py "$LOCAL_VERSION"   # ...and the auryn-* pins
           mkdir -p "$RUNNER_TEMP/dist"
           uv build --out-dir "$RUNNER_TEMP/dist" .
           for d in packages/*/; do
             uv build --out-dir "$RUNNER_TEMP/dist" "$d"
           done
+          # the release's own check, so a pull request that breaks it fails here
+          uv run --no-project --with packaging==25.0 python .github/scripts/check_dist.py "$LOCAL_VERSION" "$RUNNER_TEMP/dist"
 
       - name: Install ${{ matrix.spec }} and verify
         env:
