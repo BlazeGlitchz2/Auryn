@@ -9,7 +9,8 @@ finds is still kept (recall preserved). Both rankers run natively against the sa
 (one store -- full-text index + vector index), so hybrid is a small fusion step, not a second
 system.
 
-Degrades gracefully: no embedding model -> lexical-only; no full-text index yet -> vector-only.
+Degrades gracefully: no embedding model or no vector index yet -> lexical-only; no full-text index
+yet -> vector-only.
 """
 
 from __future__ import annotations
@@ -26,6 +27,12 @@ RRF_K = 60
 default. Larger k flattens the contribution of top ranks (less winner-take-all)."""
 
 DEFAULT_RETURN_PROPERTIES = ("name", "qualified_name", "doc", "source")
+
+NO_VECTORS = ("this graph has no embeddings yet. They are normally built in the background after indexing; if "
+              "they don't appear, `auryn embed --graph-name {}` builds them or says why it can't.")
+"""Why a graph without a vector index is searched by keywords only, as the user reads it; takes the
+graph's name. A search can't tell whether the background pass is running, failed or is switched off, so
+the text has to be true for each, and leads to the command that gives the reason."""
 
 
 def rrf_fuse(ranked_id_lists: list[list[str]], k: int = RRF_K) -> list[tuple[str, float]]:
@@ -51,16 +58,21 @@ def hybrid_search(
 ) -> list[dict]:
     """Fused lexical + vector search. Pulls `candidates` (default max(3k, 20)) from each ranker,
     fuses by RRF, returns the top `k` rows (`id`, `kind`, the projected props, and a fused
-    `score`), best-first. `embedder=None` or a model that can't load -> lexical-only; a graph
-    without a full-text index yet -> vector-only. Returns [] only when both rankers are empty.
-    When the vector ranker fails, the reason is appended to `notes` (if given) so the caller can
-    tell the user why the results are keyword matches only."""
+    `score`), best-first. `embedder=None` or a model that can't load -> lexical-only; so is a graph
+    without a vector index yet, and the model isn't loaded for it; a graph without a full-text index
+    yet -> vector-only. Returns [] only when both rankers are empty. When the graph has no vector index
+    or the vector ranker fails, the reason is appended to `notes` (if given) so the caller can tell the
+    user why the results are keyword matches only."""
     n = candidates or max(3 * k, 20)
     lexical = writer.fulltext_search(query, n, return_properties=return_properties)
     vector: list[dict] = []
     if embedder is not None:
         try:
-            vector = writer.knn_search(embedder.embed_query(query), n, return_properties=return_properties)
+            # Checked first: embedding the query loads the model, which may have to be downloaded.
+            if writer.vector_index_dim() is not None:
+                vector = writer.knn_search(embedder.embed_query(query), n, return_properties=return_properties)
+            elif notes is not None:
+                notes.append(NO_VECTORS.format(writer._graph.name))
         except Exception as exc:  # model unavailable (offline / not installed, API down) -> lexical-only
             logger.debug("hybrid_search: vector ranker unavailable; lexical-only", exc_info=True)
             if notes is not None:

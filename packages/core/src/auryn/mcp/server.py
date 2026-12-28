@@ -45,6 +45,7 @@ from auryn.core import lifecycle
 from auryn.core import remote_guard
 from auryn.core import usage
 from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
+from auryn.core.embeddings.search import NO_VECTORS
 from auryn.core.graph_client import GraphWriter
 from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
@@ -529,10 +530,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         raise search_error
             elif mode == "semantic":
                 embedder = _cached_embedder()
-                mismatch = _model_mismatch(writer, gname, embedder)
-                if mismatch:
+                why_not = _model_mismatch(writer, gname, embedder)
+                if not why_not and writer.vector_index_dim() is None:  # don't load the model for nothing
+                    why_not = NO_VECTORS.format(gname)
+                if why_not:
                     return {"graph": gname, "query": query, "mode": mode, "results": [],
-                            "hint": f"semantic search unavailable: {mismatch} Try mode='lexical', or locate()."}
+                            "hint": f"semantic search unavailable: {why_not} Try mode='lexical', or locate()."}
                 hits = writer.knn_search(embedder.embed_query(query), k, return_properties=rp)
             else:  # hybrid (default) -- degrades to lexical/vector internally if one ranker is down
                 mode = "hybrid"
