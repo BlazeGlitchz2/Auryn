@@ -301,10 +301,10 @@ def ingest_dir(monkeypatch):
     monkeypatch.setattr(cli_module, "_migrate_schema_if_stale", lambda *a: None)
     monkeypatch.setattr("auryn.core.ingest.ingest_repository", lambda *a, **k: SimpleNamespace(project_name="shop"))
 
-    def run(*args, answer: str | None = None, command: str = "dir", failed: tuple[str, ...] = ()):
+    def run(*args, answer: str | None = None, command: str = "dir", failed: tuple[str, ...] = (), server=()):
         monkeypatch.setattr(cli_module, "_can_ask", lambda: answer is not None)
         monkeypatch.setattr(cli_module, "_echo_ingest_report", lambda report, background_failures: list(failed))
-        result = CliRunner().invoke(cli, ["ingest", command, *map(str, args), "--trigger", "manual"], input=answer)
+        result = CliRunner().invoke(cli, ["ingest", *server, command, *map(str, args), "--trigger", "manual"], input=answer)
         assert result.exit_code == bool(failed), result.output
         return result.output
 
@@ -369,15 +369,19 @@ def test_an_ingest_that_fails_still_shows_the_command(tmp_path, ingest_dir):
     assert GO in ingest_dir(repo, failed=("python",))
 
 
-def test_after_a_clone_the_command_keeps_the_graph_that_was_built(tmp_path, monkeypatch, ingest_dir):
+@pytest.mark.parametrize("server, named", [
+    ((), ""), (("--host", "db", "--username", "me", "--password", "hidden"), "--host db --port 6379 --username me ")])
+def test_after_a_clone_the_command_keeps_the_graph_that_was_built(tmp_path, monkeypatch, ingest_dir, server, named):
     source = _repo(tmp_path / "source" / "shop", {"main.go": 1})
     subprocess.run(["git", "add", "."], cwd=source, check=True)
     subprocess.run(["git", "-c", "user.email=t@e", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "m"],
                    cwd=source, check=True)
     (tmp_path / "work").mkdir()
     monkeypatch.chdir(tmp_path / "work")
-    output = ingest_dir(source.as_uri(), "--project-name", "api", command="repo")
-    assert f"{GO}\nThen run:  auryn sync --deep inline " in output  # `sync` goes by the registration
+    output = ingest_dir(source.as_uri(), "--project-name", "api", command="repo", server=server)
+    command = output.split(f"{GO}\nThen run:  ")[1]
+    assert command.startswith(f"auryn sync --deep inline {named}") and ("--host" in command) is bool(server)
+    assert "hidden" not in output
     [registered] = load_config().repos
     assert (Path(registered.local_dir).name, registered.project_name) == ("shop", "api")
 

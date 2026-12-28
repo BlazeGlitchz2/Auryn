@@ -3615,9 +3615,13 @@ def ingest_repo(
         failed = _echo_ingest_report(report, background_failures=bg["failed"])
         _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger,
                       filters=_filters)
-        # `sync` keeps the graph, the project name and the filters that were just registered.
-        _echo_missing_deep_tools(dest, tools,
-                                 f"Then run:  {_shell_command(['auryn', 'sync', '--deep', 'inline', str(dest)])}")
+        # `sync` keeps the graph, the project name and the filters that were just registered. The server
+        # isn't registered, so it is named here; a password is left to the user, not printed.
+        server = [] if not o["host"] else ["--host", o["host"], "--port", str(o["port"] or 6379),
+                                           *(["--username", o["username"]] if o["username"] else []),
+                                           *(["--ssl"] if o["ssl"] else [])]
+        again = _shell_command(["auryn", "sync", "--deep", "inline", *server, str(dest)])
+        _echo_missing_deep_tools(dest, tools, f"Then run:  {again}")
         if failed:
             raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
         return
