@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from auryn.core.app_config import load_backend
 
 
@@ -166,3 +168,42 @@ def test_git_info_enabled_requires_a_real_toml_boolean(tmp_path, monkeypatch):
     # Only a real TOML boolean `true` enables the feature.
     (home / "config.toml").write_text("[git_info]\nenabled = true\n")
     assert load_config().git_info_enabled is True
+
+
+def test_a_repo_whose_local_dir_is_not_text_is_left_out(tmp_path, monkeypatch):
+    """`local_dir = 123` names no folder: `Path()` raised TypeError in the save watcher (and in
+    `install`, which starts it). It is left out, like a repo with no `local_dir` at all."""
+    from auryn.core.app_config import load_config
+    home = tmp_path / "cg"
+    home.mkdir()
+    monkeypatch.setenv("AURYN_HOME", str(home))
+
+    (home / "config.toml").write_text('[[repo]]\nlocal_dir = 123\ntrigger = "save"\n\n'
+                                      '[[repo]]\nlocal_dir = "/work/api"\n')
+    assert [r.local_dir for r in load_config().repos] == ["/work/api"]
+
+
+def test_a_config_that_cannot_be_encoded_leaves_the_file_as_it_was(tmp_path, monkeypatch):
+    from auryn.core.app_config import AgentRegistration, Config, load_config, save_config
+    from auryn.core.home import config_path
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path))
+    good = Config(agents=(AgentRegistration(name="codex", config_path="/profile-项目/hooks.json"),))
+    save_config(good)
+    assert "项目" in config_path().read_text(encoding="utf-8") and load_config() == good
+    with pytest.raises(UnicodeEncodeError):
+        save_config(Config(agents=(AgentRegistration(name="codex", config_path="/bad-\udcff"),)))
+    assert load_config() == good
+
+
+def test_a_config_an_older_version_saved_in_windows_own_encoding_still_loads(tmp_path, monkeypatch):
+    import locale
+
+    from auryn.core.app_config import load_config
+    from auryn.core.home import config_path
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path))
+    monkeypatch.setattr(locale, "getencoding", lambda: "cp1252")
+    config_path().write_bytes(
+        "[[install.agents]]\r\nname = 'cursor'\r\nconfig_path = 'C:/José/mcp.json'\r\n".encode("cp1252"))
+    assert load_config().agents[0].config_path == "C:/José/mcp.json"

@@ -1,0 +1,39 @@
+[project]
+name = "auryn-lean"
+dynamic = ["version"]
+description = "Lean 4 language plugin for Auryn: a fast line scanner (no grammar, no toolchain) extracting each declaration -- theorems, definitions, instances, structures, classes and inductives -- with its namespace, line range and the declarations its body names (CALLS to theorems/functions, DEPENDS_ON types), plus module imports; and a deep pass that builds each Lake project in place and asks Lean itself what every declaration uses."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "auryn-core",
+]
+
+# Import-light lazy GitLanguage (nothing imported until a source has .lean files). See core/registry.py.
+[project.entry-points."auryn.languages"]
+lean = "auryn.ingestors.lean.plugin"
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/auryn"]
+
+# ── version: derived from git (hatch-vcs) ────────────────────────────────────
+# Every commit -- and every build of a modified tree (local part `+g<sha>.d<timestamp>`) -- gets
+# its own version, and uv's build cache is keyed on the git commit and the source files (by default
+# it only watches pyproject.toml). Together these stop `uv tool install --force <clone>` from
+# silently reinstalling a stale cached build. An sdist keeps the version it was built with, and a
+# `git archive` / GitHub ZIP reads it from .git_archival.txt; a tree with neither falls back to
+# 0.0.0.dev0 -- a development version, so it can't pass for a release.
+[tool.hatch.version]
+source = "vcs"
+fallback-version = "0.0.0.dev0"
+raw-options = { root = "../..", local_scheme = "node-and-timestamp" }
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" }, { git = { commit = true, tags = true } },
+    { file = "src/**/*.py" }, { file = "src/**/*.js" }, { file = "src/**/*.md" }, { file = "src/**/*.cs" }, { file = "src/**/*.html" }, { file = "src/**/*.css" }, { file = "src/**/*.csproj" },
+]

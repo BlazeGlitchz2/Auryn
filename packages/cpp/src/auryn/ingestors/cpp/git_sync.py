@@ -33,6 +33,19 @@ from auryn.ingestors.cpp.schema import NODE_SCHEMAS
 
 logger = logging.getLogger(__name__)
 
+
+def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
+    """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
+    record = getattr(writer, "record_deep_unavailable", None)
+    if record is None:
+        return
+    try:
+        record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
+
 # Provenance-format marker stamped on the Project node once a graph has been built with the
 # File-[:DEFINES|DECLARES]->entity provenance the authored incremental engine reads (ADR 0005). A C++
 # graph built by an OLDER Auryn (full-recompute only, NO provenance edges) lacks it; the incremental
@@ -154,6 +167,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     it emits self-CALLS -- so deep does NOT gate but DOES author self-edges."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("cpp deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -175,6 +189,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
         scip_clang._tool_command()
     except scip_clang.ScipClangUnavailable as exc:
         logger.warning("cpp deep pass not opted in (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        _record_deep_unavailable(writer, proj_id, str(exc), target_sha)
         return _fall_back()
 
     try:
@@ -185,6 +201,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
             scip_bytes = scip_clang.run_scip(str(workdir))
     except scip_clang.ScipClangUnavailable as exc:
         logger.warning("cpp deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        _record_deep_unavailable(writer, proj_id, str(exc), target_sha)
         return _fall_back()
 
     locations = resolution.callable_locations(files, proj_id)
@@ -216,6 +234,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
             yield item
         yield from deep.edges
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
         logger.warning("cpp deep pass: graph moved to %s while analyzing %s; discarding stale result",

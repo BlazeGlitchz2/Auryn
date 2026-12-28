@@ -7,12 +7,11 @@ when available, otherwise the public REST API, and are gated by a public visibil
 
 from __future__ import annotations
 
-import json
 import functools
 import hashlib
 import http.client
+import json
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -21,14 +20,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import git
-from redis.exceptions import ResponseError
-
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from redis.exceptions import ResponseError
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +55,10 @@ def purge_git_info(writer: GraphWriter) -> int:
     for label in GIT_INFO_LABELS:
         try:
             rows = writer.ro_query(f"MATCH (n:{label}) RETURN count(n)").result_set
-            removed += int(rows[0][0]) if rows else 0
-            writer.query(f"MATCH (n:{label}) DETACH DELETE n")
+            n = int(rows[0][0]) if rows else 0
+            removed += n
+            if n:  # nothing to delete is the common case (git-info off): no write at all
+                writer.query(f"MATCH (n:{label}) DETACH DELETE n")
         except Exception:
             logger.exception("Failed removing :%s Git information nodes", label)
             raise
@@ -195,14 +195,11 @@ def _commit_file_changes(commit: git.Commit) -> list[dict]:
 
 def _clean_git_env() -> dict:
     """The environment with Git's location overrides removed, so a `git` subprocess honors `-C <dir>`
-    instead of an inherited GIT_DIR/GIT_WORK_TREE. Those are set inside a git hook -- which is one of
-    this feature's triggers -- and would otherwise make `git log` read a different checkout than the
-    one we passed with -C."""
-    env = dict(os.environ)
-    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_COMMON_DIR", "GIT_NAMESPACE"):
-        env.pop(var, None)
-    return env
+    instead of an inherited GIT_DIR/GIT_WORK_TREE (set inside a git hook, one of this feature's triggers).
+    Shared with `GitRepoCache.checkout_into`."""
+    from auryn.core.git_source import clean_git_env
+
+    return clean_git_env()
 
 
 def _batch_commit_file_changes(repo: git.Repo, commits: list[git.Commit]) -> dict[str, list[dict]]:
@@ -247,17 +244,37 @@ def _batch_commit_file_changes(repo: git.Repo, commits: list[git.Commit]) -> dic
     return changes_by_sha
 
 
-def _code_file_index(writer: GraphWriter, source_uri: str, canonical: str) -> dict[str, list[str]]:
-    """Load source File IDs by path once, scoped by Project provenance where available."""
-    rows = writer.ro_query(
-        "MATCH (p:Project)-[:HAS_FILE]->(f:File) "
-        "WHERE p.repo_uri IN $origins RETURN DISTINCT f.path, f.id",
-        {"origins": [source_uri, canonical]},
-    ).result_set
-    if not rows:
-        # The scoped query found no matching Project for this repo. Falling back to every File by path
-        # risks cross-linking to another repo's same-named files, so only do it when the graph has NO
-        # repo-scoped projects at all (code not ingested, or a bare test graph -- at most this one repo).
+_CODE_FILE_NODES = (
+    ("File", "HAS_FILE", "n.path"),
+    ("Module", "HAS_PACKAGE|HAS_SUBPACKAGE|HAS_MODULE*1..", "coalesce(n.file_path, n.path)"),
+)
+"""The code nodes that stand for a source file, as (label, containment from its Project, repo-relative
+path). Most ingestors emit a `File` with `path`; Python models a source file as a `Module` with
+`file_path` under its packages, TypeScript as a `Module` with `path`. A Go/Java/Julia `Module` carries
+neither, so it never matches a changed path."""
+
+
+def _code_file_index(writer: GraphWriter, source_uri: str, canonical: str) -> dict[str, list[tuple[str, str]]]:
+    """The code nodes each repo-relative path links to, as (label, id), loaded once and scoped by
+    Project provenance where available."""
+    def load(scoped: bool) -> dict[str, list[tuple[str, str]]]:
+        paths: dict[str, list[tuple[str, str]]] = {}
+        for label, containment, path in _CODE_FILE_NODES:
+            match = (f"MATCH (p:Project)-[:{containment}]->(n:{label}) WHERE p.repo_uri IN $origins AND"
+                     if scoped else f"MATCH (n:{label}) WHERE")
+            rows = writer.ro_query(f"{match} {path} IS NOT NULL RETURN DISTINCT {path}, n.id",
+                                   {"origins": [source_uri, canonical]}).result_set
+            for file_path, node_id in rows:
+                if file_path and node_id:
+                    paths.setdefault(str(file_path), []).append((label, str(node_id)))
+        return paths
+
+    paths = load(scoped=True)
+    if not paths:
+        # The scoped query found no matching Project for this repo. Falling back to every code file
+        # node by path risks cross-linking to another repo's same-named files, so only do it when the
+        # graph has NO repo-scoped projects at all (code not ingested, or a bare test graph -- at most
+        # this one repo).
         # A single project that is NOT this repo must NOT be matched: if any repo project exists but
         # none matched, this repo isn't identifiable here, so skip CHANGED edges rather than guess
         # (commits still carry their changed_files property).
@@ -269,11 +286,7 @@ def _code_file_index(writer: GraphWriter, source_uri: str, canonical: str) -> di
             logger.debug("No Project matched %r/%r (%d repo project(s) present); skipping CHANGED edges",
                          source_uri, canonical, repo_count)
             return {}
-        rows = writer.ro_query("MATCH (f:File) RETURN DISTINCT f.path, f.id").result_set
-    paths: dict[str, list[str]] = {}
-    for path, file_id in rows:
-        if path and file_id:
-            paths.setdefault(str(path), []).append(str(file_id))
+        paths = load(scoped=False)
     return paths
 
 
@@ -930,8 +943,8 @@ def sync_git_info(
                 "change_type": change["change_type"],
             }
             path = change["path"]
-            edge_batch.extend(_edge("CHANGED", "GitCommit", cid, "File", target_id, **properties)
-                              for target_id in file_targets.get(path, ()))
+            edge_batch.extend(_edge("CHANGED", "GitCommit", cid, label, target_id, **properties)
+                              for label, target_id in file_targets.get(path, ()))
         if len(edge_batch) >= 2000:
             writer.merge_edges(edge_batch)
             edge_batch.clear()
@@ -943,8 +956,10 @@ def sync_git_info(
     # re-adding, so each ends with exactly one target. Local tags: delete just these tags' TAGS_COMMIT
     # (leaves github-only tags' edges intact when a local tag counterpart is re-added here anyway).
     local_tag_ids = [f"{repo_id}/tag/{urllib.parse.quote(t.name, safe='')}" for t in local_tags]
-    if local_tag_ids:
-        writer.query("MATCH (t:GitTag)-[e:TAGS_COMMIT]->() WHERE t.id IN $ids DELETE e", {"ids": local_tag_ids})
+    # Serial 2000-id slices: a repo's tag list is repo-sized, and a list-membership test costs ~ list
+    # size per row on newer FalkorDB engines (#975).
+    write_chunked(writer, "MATCH (t:GitTag)-[e:TAGS_COMMIT]->() WHERE t.id IN $ids DELETE e",
+                  {"ids": local_tag_ids}, "ids")
     # Branches are fully re-enumerated from repo.heads below, so drop all of this repo's branch target
     # edges up front and re-add the current set.
     writer.query(
@@ -981,7 +996,7 @@ def sync_git_info(
     remote_due = force_remote or not previous_remote_sync
     if previous_remote_sync and not force_remote:
         try:
-            remote_due = datetime.now(timezone.utc) - datetime.fromisoformat(previous_remote_sync) >= timedelta(days=1)
+            remote_due = datetime.now(UTC) - datetime.fromisoformat(previous_remote_sync) >= timedelta(days=1)
         except ValueError:
             remote_due = True
     remote_synced_at = previous_remote_sync
@@ -999,7 +1014,7 @@ def sync_git_info(
                 "releases": sum(n.label == "GitRelease" for n in remote_nodes),
                 "github_tags": sum(n.label == "GitTag" and n.properties.get("source") == "github" for n in remote_nodes),
             })
-            remote_synced_at = datetime.now(timezone.utc).isoformat()
+            remote_synced_at = datetime.now(UTC).isoformat()
         except _remote_errs as exc:
             logger.warning("GitHub metadata was skipped for %s: %s", canonical, exc)
             remote_nodes = []
