@@ -33,7 +33,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import git
-from auryn.core import generated
+from auryn.core import generated, remote_guard
 from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
 from auryn.core.source_filter import (
@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 _FETCH_REFSPEC = "+refs/heads/*:refs/heads/*"
 
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "auryn"
+
+
+class UnknownRefError(ValueError):
+    """A ref (branch, tag, sha) that matches nothing in the repository: the caller's input, not a fault."""
 
 
 def cache_home() -> Path:
@@ -158,7 +162,7 @@ def clean_git_env() -> dict:
     return env
 
 
-def _local_repo_root(repo_uri: str) -> Path | None:
+def local_repo_root(repo_uri: str) -> Path | None:
     """The repository at local path `repo_uri` (its top folder, or a bare repository's own), or
     None when `repo_uri` is a URL or a folder that isn't the top of a repository."""
     if not os.path.isdir(repo_uri):
@@ -177,7 +181,7 @@ class GitRepoCache:
     needs to be persisted anywhere)."""
 
     def __init__(self, repo_uri: str, cache_root: Path, file_filter: SourceFilter | None = None) -> None:
-        local = _local_repo_root(repo_uri)
+        local = local_repo_root(repo_uri)
         self._local = local is not None
         if local is not None:
             self._repo_uri = str(local)
@@ -198,12 +202,16 @@ class GitRepoCache:
         if self._local:
             return
         if self._path.exists():
+            # checked before every network operation: the URL the cached clone's origin really holds
+            env = remote_guard.git_env(self._repo_uri, str(self._path), remote="origin")
             repo = git.Repo(str(self._path))
-            repo.remotes.origin.fetch()
+            with repo.git.custom_environment(**env):
+                repo.remotes.origin.fetch()
             return
 
+        env = remote_guard.git_env(self._repo_uri)
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        repo = git.Repo.clone_from(self._repo_uri, str(self._path), bare=True)
+        repo = git.Repo.clone_from(self._repo_uri, str(self._path), bare=True, env=env or None)
         with repo.config_writer() as cw:
             cw.set_value('remote "origin"', "fetch", _FETCH_REFSPEC)
 
@@ -213,7 +221,11 @@ class GitRepoCache:
         default branch as of whenever this repo was first cloned (see module
         docstring)."""
         repo = git.Repo(str(self._path))
-        output = repo.git.ls_remote("--symref", self._repo_uri, "HEAD")
+        if self._local:  # read in place: no transport (git's insteadOf rules apply to local paths too)
+            return repo.git.symbolic_ref("--short", "HEAD")
+        env = remote_guard.git_env(self._repo_uri, str(self._path))
+        with repo.git.custom_environment(**env):
+            output = repo.git.ls_remote("--symref", self._repo_uri, "HEAD")
         symref_line = next(line for line in output.splitlines() if line.startswith("ref:"))
         ref = symref_line.split()[1]
         return ref.removeprefix("refs/heads/")
@@ -231,7 +243,7 @@ class GitRepoCache:
         try:
             return repo.commit(target).hexsha
         except git.BadName as e:
-            raise ValueError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
+            raise UnknownRefError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
 
     def list_refs(self) -> dict:
         """Every branch and tag currently on the remote, plus which branch is the

@@ -173,7 +173,7 @@ copilot plugin install auryn@auryn
 | `get_entities` | read | The full record of each `id` you pass, source code included, or only the fields you name. |
 | `get_schema` / `run_cypher` | read | The graph's node and link types, and your own **read-only** Cypher queries. |
 
-`AURYN_MCP_TOOLS=all` adds `ask` (questions in plain words), `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between graphs), `impact_of_diff` (what a diff reaches) and `reachable_cves` (known vulnerabilities your code can reach).
+`AURYN_MCP_TOOLS=all` adds `ask` (questions in plain words), `ingest_repository` (build from a git repo: a local path, or an `https://` or `ssh://` address on a public host; `AURYN_GIT_ALLOW_PRIVATE_HOSTS=1` allows private hosts too), `list_graphs` / `use_graph` (switch between graphs), `impact_of_diff` (what a diff reaches) and `reachable_cves` (known vulnerabilities your code can reach).
 
 </details>
 
