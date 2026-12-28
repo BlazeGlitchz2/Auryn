@@ -737,7 +737,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
 
     from auryn.core import watcher
     from auryn.core.app_config import (
-        load_config, set_git_info_enabled, set_ingest_deps, set_resync_trigger,
+        get_repo, load_config, set_git_info_enabled, set_ingest_deps, set_resync_trigger,
     )
     from auryn.core.home import config_path
     from auryn.core.install import default_server_command, do_install
@@ -779,9 +779,13 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             else:  # options answered every other question: the install goes on as it did before
                 unasked = True
     new_backend = not _same_database(saved.backend, chosen)
-    # A resync of a graph that is in this database runs no deep pass: nothing to ask then.
-    tools = _missing_deep_tools(repo) if index and plan is not None and (plan[0] == "index" or new_backend) else []
-    wanted_tools = [] if yes else _ask_deep_tools(repo, tools)
+    tools = []
+    if index and plan is not None and (plan[0] == "index" or new_backend):
+        # A resync of a graph that is in this database runs no deep pass: nothing to ask then. One into
+        # a new database does, on the registered folder and with the filters it was registered with.
+        registered = get_repo(plan[1])
+        tools = _missing_deep_tools(plan[1], registered.ingest_filters() if registered else None)
+    wanted_tools = [] if yes or not tools else _ask_deep_tools(plan[1], tools)
     was_git_info_enabled = load_config().git_info_enabled
     if agents and os.environ.get("AURYN_HOME"):
         # the agents' entries start `auryn mcp` without this AURYN_HOME: they'd read the default home
@@ -850,12 +854,12 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         _say(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
              f"{_shell_command(['auryn', *plan[2]])}")
     elif index and plan is not None:
-        installed = _install_deep_tools(repo, wanted_tools)
+        installed = _install_deep_tools(plan[1], wanted_tools)
         state = _index_repo(repo, plan, wait, new_backend=new_backend)
         if state in ("ready", "building"):
             from auryn.core.plugins import _shell_command
 
-            _echo_missing_deep_tools(repo, [t for t in tools if t not in installed],
+            _echo_missing_deep_tools(plan[1], [t for t in tools if t not in installed],
                                      f"Then run:  {_shell_command(['auryn', *plan[2]])}")
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
@@ -1247,15 +1251,16 @@ def _index_question(repo, trigger: str) -> str:
     return _plain(f"Index this repo now ({repo})? It builds the repo's code graph{also}.")
 
 
-def _missing_deep_tools(root, filters: dict | None = None) -> list:
+def _missing_deep_tools(root, filters: dict | None = None, commit: str | None = None) -> list:
     """The indexers (deep_tools.DeepTool) that the deep pass of an ingest of `root` with these file
-    `filters` needs and won't find. A look that fails finds none: it must not stop the ingest."""
+    `filters` (at `commit`, if given) needs and won't find. A look that fails finds none: it must not stop the ingest."""
     from auryn.core import deep_tools
     from auryn.core.app_config import FILTER_KEYS
     from auryn.core.source_filter import SourceFilter
 
     try:
-        return deep_tools.missing(root, SourceFilter.build(**{k: (filters or {}).get(k, ()) for k in FILTER_KEYS}))
+        file_filter = SourceFilter.build(**{k: (filters or {}).get(k, ()) for k in FILTER_KEYS})
+        return deep_tools.missing(root, file_filter, commit)
     except Exception:  # noqa: BLE001 -- the graph can be built without them
         return []
 
@@ -1298,10 +1303,10 @@ def _install_deep_tools(root, tools: list) -> list:
     return installed
 
 
-def _offer_deep_tools(root, deep: str, filters: dict | None = None) -> list:
-    """Before an ingest of `root`: offer to install the indexers its deep pass would miss. Returns those
+def _offer_deep_tools(root, deep: str, filters: dict | None = None, commit: str | None = None) -> list:
+    """Before an ingest of `root` (at `commit`, if given): offer to install the indexers its deep pass would miss. Returns those
     it will still miss, for _echo_missing_deep_tools once the graph is built."""
-    tools = [] if deep == "off" else _missing_deep_tools(root, filters)
+    tools = [] if deep == "off" else _missing_deep_tools(root, filters, commit)
     installed = _install_deep_tools(root, _ask_deep_tools(root, tools))
     return [t for t in tools if t not in installed]
 
@@ -3525,9 +3530,9 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger,
                   filters=filters)
+    _echo_missing_deep_tools(resolve_project_root(path), tools)
     if failed:
         raise SystemExit(1)  # a language or its deep pass failed; signal it AFTER wiring the trigger (#857)
-    _echo_missing_deep_tools(resolve_project_root(path), tools)
 
 
 @ingest_group.command("repo")
@@ -3596,14 +3601,14 @@ def ingest_repo(
         failed = _echo_ingest_report(report, background_failures=bg["failed"])
         _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger,
                       filters=_filters)
+        _echo_missing_deep_tools(dest, tools, f"Then run:  {_shell_command(['auryn', 'ingest', 'dir', str(dest)])}")
         if failed:
             raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
-        _echo_missing_deep_tools(dest, tools, f"Then run:  {_shell_command(['auryn', 'ingest', 'dir', str(dest)])}")
         return
 
     # Local path: ingest at --ref (bare-clone cache), then wire the trigger onto the checkout.
     graph = ctx.obj["graph_name"] or graph_name_for_repo(repo_uri)
-    tools = _offer_deep_tools(resolve_project_root(repo_uri), deep, _filters)
+    tools = _offer_deep_tools(resolve_project_root(repo_uri), deep, _filters, commit=ref or "HEAD")
     writer = _ingest_writer(ctx, graph)
     try:
         with _surfaced_background_deep() as bg:
@@ -3620,9 +3625,9 @@ def ingest_repo(
     # forget find the same project.
     _wire_trigger(local_dir, graph, report.project_name, trigger or load_config().resync_trigger,
                   filters=_filters)
+    _echo_missing_deep_tools(resolve_project_root(repo_uri), tools)
     if failed:
         raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
-    _echo_missing_deep_tools(resolve_project_root(repo_uri), tools)
 
 
 @cli.command("quickstart")

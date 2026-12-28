@@ -103,6 +103,8 @@ def _missing(*args) -> list[str]:
     ({"app.py": 30, "static/menu.js": 1}, []),  # one script doesn't make it a JavaScript project
     ({"app.py": 600, "web/view.ts": 50}, ["scip-typescript"]),  # a small share, and still a lot of code
     ({"app.py": 1, "vendor/lib/dep.go": 9, "node_modules/x/index.js": 9}, []),  # not its own code
+    ({"app.py": 1, "third_party/dep.go": 60}, []),
+    ({"main.go": 1, "third_party/dep.py": 10}, ["scip-go"]),  # nor does it make the repo's own share small
 ])
 def test_missing_names_the_tools_of_the_repos_languages(tmp_path, files, names, git):
     assert _missing(_repo(tmp_path / "shop", files, git)) == names
@@ -113,6 +115,44 @@ def test_missing_looks_at_the_files_the_ingest_takes(tmp_path):
     (repo / ".gitignore").write_text("web/\n")
     assert _missing(repo) == ["scip-go"]
     assert _missing(repo, SourceFilter.build(exclude_suffixes=[".go"])) == []
+
+
+def test_missing_goes_by_the_policy_for_generated_files_and_dependencies(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "shop", {"app.py": 1, "vendor/dep.go": 1})
+    (repo / "bundle.min.js").write_text("")
+    assert _missing(repo) == []
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "1")
+    assert _missing(repo) == ["scip-go"]
+    monkeypatch.setenv("AURYN_INCLUDE_GENERATED", "1")
+    assert _missing(repo) == ["scip-go", "scip-typescript"]
+
+
+def test_missing_reads_the_commit_that_is_ingested(tmp_path):
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    commit = ["git", "-c", "user.email=t@e", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "m"]
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(commit, cwd=repo, check=True)
+    subprocess.run(["git", "tag", "go"], cwd=repo, check=True)
+    subprocess.run(["git", "mv", "main0.go", "main.py"], cwd=repo, check=True)
+    subprocess.run(commit, cwd=repo, check=True)
+    (repo / "new.rs").write_text("")  # in no commit
+    assert _missing(repo) == ["rust-analyzer"]
+    assert _missing(repo, None, "HEAD") == []
+    assert _missing(repo, None, "go") == ["scip-go"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-ins are scripts")
+def test_a_program_of_the_repo_is_neither_run_nor_counted(tmp_path, monkeypatch):
+    """PATH can reach into the repo. The deep passes refuse an indexer there, and nobody said yes to a
+    `rustup` of the repo's own: a look must not run it."""
+    repo = _repo(tmp_path / "shop", {"main.go": 1, "app.ts": 1, "lib.rs": 1})
+    for name in ("scip-go", "scip-typescript", "rust-analyzer", "rustup"):
+        _program(repo / "tools" / name, f"open({str(tmp_path / 'ran.txt')!r}, 'w')")
+    for entry in (str(repo / "tools"), "tools"):
+        monkeypatch.chdir(repo)
+        monkeypatch.setenv("PATH", entry + os.pathsep + str(tmp_path / "bin"))
+        assert _missing(repo) == ["scip-go", "rust-analyzer", "scip-typescript"]
+    assert not (tmp_path / "ran.txt").exists()
 
 
 def test_a_tool_on_path_or_named_by_the_user_is_not_missing(tmp_path, machine, monkeypatch):
@@ -210,6 +250,22 @@ def test_a_program_of_the_repo_is_not_an_installer(tmp_path, monkeypatch):
     assert tool.installer(str(repo)) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_the_installer_that_is_checked_is_the_one_that_runs(tmp_path, monkeypatch):
+    """`link/../tools` is a folder outside the repo where `link` points outside; shortened to `tools` it
+    would be the repo's own."""
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    [tool] = deep_tools.missing(repo)
+    _program(repo / "tools" / "go")
+    outside = _program(tmp_path / "outside" / "tools" / "go")
+    (tmp_path / "outside" / "deep").mkdir()
+    (repo / "link").symlink_to(tmp_path / "outside" / "deep")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PATH", "link/../tools")
+    program = tool.installer(str(repo))
+    assert os.path.isabs(program) and os.path.samefile(program, outside)
+
+
 # -- the question, before an ingest ---------------------------------------------------------------
 
 @pytest.fixture
@@ -226,12 +282,13 @@ def ingest_dir(monkeypatch):
     monkeypatch.setattr("auryn.core.ingest.embed_after_ingest", lambda *a: None)
     monkeypatch.setattr(cli_module, "_ingest_writer", lambda ctx, graph: None)
     monkeypatch.setattr(cli_module, "_migrate_schema_if_stale", lambda *a: None)
-    monkeypatch.setattr(cli_module, "_echo_ingest_report", lambda report, background_failures: [])
+    monkeypatch.setattr("auryn.core.ingest.ingest_repository", lambda *a, **k: SimpleNamespace(project_name="shop"))
 
-    def run(*args, answer: str | None = None):
+    def run(*args, answer: str | None = None, command: str = "dir", failed: tuple[str, ...] = ()):
         monkeypatch.setattr(cli_module, "_can_ask", lambda: answer is not None)
-        result = CliRunner().invoke(cli, ["ingest", "dir", *map(str, args), "--trigger", "manual"], input=answer)
-        assert result.exit_code == 0, result.output
+        monkeypatch.setattr(cli_module, "_echo_ingest_report", lambda report, background_failures: list(failed))
+        result = CliRunner().invoke(cli, ["ingest", command, *map(str, args), "--trigger", "manual"], input=answer)
+        assert result.exit_code == bool(failed), result.output
         return result.output
 
     run.ingested = ingested
@@ -288,6 +345,24 @@ def test_a_failed_install_doesnt_stop_the_ingest(tmp_path, machine, ingest_dir):
     output = ingest_dir(repo, answer="y\n")
     assert f"Could not set up scip-go: `{GO}` ended with exit code 1. The graph is built without it." in output
     assert ingest_dir.ingested == [False] and "linked by name" in output
+
+
+def test_an_ingest_that_fails_still_shows_the_command(tmp_path, ingest_dir):
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    assert GO in ingest_dir(repo, failed=("python",))
+
+
+def test_ingest_repo_asks_about_the_ref_it_ingests(tmp_path, machine, ingest_dir):
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    _go(machine, tmp_path / "home")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.email=t@e", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "m"],
+                   cwd=repo, check=True)
+    subprocess.run(["git", "tag", "go"], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "-q", "--orphan", "docs"], cwd=repo, check=True)
+    subprocess.run(["git", "rm", "-rqf", "."], cwd=repo, check=True)
+    assert "Install it now?" not in ingest_dir(repo, answer="", command="repo")
+    assert "Installed scip-go." in ingest_dir(repo, "--ref", "go", answer="y\n", command="repo")
 
 
 def test_a_look_that_fails_doesnt_stop_the_ingest(tmp_path, monkeypatch, ingest_dir):
@@ -366,13 +441,33 @@ def test_install_asks_when_a_new_database_gets_the_graph(tmp_path, machine, setu
     assert setup.events == [(["sync", "--deep", "inline", str(setup.repo)], True)]
 
 
+def test_a_new_database_is_asked_about_as_the_repo_was_registered(tmp_path, machine, setup):
+    """What is rebuilt there is the registered folder, with its own file filters."""
+    _go(machine, tmp_path / "home")
+    register_repo(RepoRegistration(local_dir=str(setup.repo), filters=(("exclude_suffixes", (".go",)),)))
+    assert "scip-go" not in setup.run(answer="")
+
+
+def test_install_in_a_linked_worktree_asks_about_the_folder_it_indexes(tmp_path, machine, setup, monkeypatch):
+    _go(machine, tmp_path / "home")
+    other = _repo(tmp_path / "other", {"app.py": 1})
+    monkeypatch.setattr(lifecycle, "index_command", lambda tree: ("resync", str(setup.repo), ["sync", str(setup.repo)]))
+    monkeypatch.chdir(other)
+    assert "Install it now?" in setup.run(answer="n\n")
+    assert load_config().declined_tools == ((str(setup.repo), "scip-go"),)
+
+
 # -- what an agent is told --------------------------------------------------------------------------
 
 def test_the_agent_is_told_what_to_ask(tmp_path, machine):
     repo = str(_repo(tmp_path / "shop", {"main.go": 1}))
     told = deep_tools.for_agent(repo)
-    assert told["tools"] == [{"language": "Go", "tool": "scip-go", "install": GO, "needs_first": "go"}]
-    assert "Ask the user" in told["ask_user"] and repo in told["ask_user"]
+    assert told["tools"] == [
+        {"language": "Go", "tool": "scip-go", "install": GO, "run_in": "an empty folder", "needs_first": "go"}]
+    assert "Ask the user" in told["ask_user"]
+    assert repo not in str(told)  # a folder's name is not Auryn's word: it could read as an instruction
+    rust = deep_tools.for_agent(str(_repo(tmp_path / "rust", {"lib.rs": 1})))
+    assert rust["tools"][0]["run_in"] == "the repository"  # rustup goes by the toolchain it pins
     _go(machine, tmp_path / "home")
     assert "needs_first" not in deep_tools.for_agent(repo)["tools"][0]
     decline_tool(repo, "scip-go")

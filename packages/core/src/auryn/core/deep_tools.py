@@ -19,7 +19,6 @@ from __future__ import annotations
 import filecmp
 import logging
 import os
-import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -27,7 +26,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from auryn.core import plugins
+import git
+
+from auryn.core import generated, plugins
+from auryn.core.dep_policy import effective_excluded_dirs
+from auryn.core.git_source import refuse_option_like
 from auryn.core.local_source import LocalDirectorySource, WorkingTreeSource
 from auryn.core.scip_runner import find_on_path, go_bin_folders, is_inside
 from auryn.core.source_filter import SourceFilter
@@ -53,16 +56,25 @@ class DeepTool:
 
     def installer(self, root: str) -> str | None:
         """The program that installs it, or None when this machine has none."""
-        program = shutil.which(self.install[0])
-        return None if program is None or is_inside(program, root) else os.path.abspath(program)
+        return _program(self.install[0], root)
+
+
+def _program(which: str, root: str, folders: tuple[str, ...] = ()) -> str | None:
+    """The absolute path of the program `which` (see find_on_path), or None: also when it is inside the repo
+    at `root`, as the deep passes refuse one there. A relative PATH entry is only anchored, not normalized:
+    `..` after a symlink keeps its meaning, so the path that is checked is the one that runs."""
+    found = find_on_path(which, folders)
+    if found and not os.path.isabs(found):
+        found = os.path.join(os.getcwd(), found)
+    return found if found and not is_inside(found, root) else None
 
 
 def _has_scip_go(root: str) -> bool:
-    return bool(os.environ.get("AURYN_SCIP_GO") or find_on_path("scip-go", go_bin_folders()))
+    return bool(os.environ.get("AURYN_SCIP_GO") or _program("scip-go", root, go_bin_folders()))
 
 
 def _has_scip_typescript(root: str) -> bool:
-    return bool(os.environ.get("AURYN_SCIP_TYPESCRIPT") or find_on_path("scip-typescript"))
+    return bool(os.environ.get("AURYN_SCIP_TYPESCRIPT") or _program("scip-typescript", root))
 
 
 def _has_rust_analyzer(root: str) -> bool:
@@ -70,9 +82,8 @@ def _has_rust_analyzer(root: str) -> bool:
     component that isn't installed doesn't count: it is on PATH, and it only prints an error."""
     if os.environ.get("AURYN_RUST_ANALYZER"):
         return True
-    rustup = shutil.which("rustup")
+    rustup = _program("rustup", root)
     if rustup:
-        rustup = os.path.abspath(rustup)
         # In the repo: it may pin a toolchain, and a look must not download that one. No stdin: an MCP
         # server's is its client.
         try:
@@ -83,7 +94,7 @@ def _has_rust_analyzer(root: str) -> bool:
                 return True
         except (OSError, subprocess.SubprocessError):
             pass
-    found = shutil.which("rust-analyzer")
+    found = _program("rust-analyzer", root)
     return bool(found) and not (rustup and filecmp.cmp(found, rustup, shallow=False))
 
 
@@ -105,20 +116,32 @@ _MIN_FILES = 50
 a Python project with one script for its web page is not asked about a TypeScript indexer."""
 
 
-def missing(root: str | Path, file_filter: SourceFilter | None = None) -> list[DeepTool]:
-    """The tools a deep pass over the repo at `root` needs and won't find. It lists the files an ingest
-    with `file_filter` would, by name and without reading them. An indexer the user points Auryn at by an
-    environment variable is theirs to set up, so it is never missing here."""
+def missing(root: str | Path, file_filter: SourceFilter | None = None, commit: str | None = None) -> list[DeepTool]:
+    """The tools a deep pass over the repo at `root` needs and won't find. It goes by the names of the files
+    an ingest with `file_filter` would take, those of `commit` when the ingest is of one and not of the
+    folder, and reads none of them. An indexer the user points Auryn at by an environment variable is
+    theirs to set up, so it is never missing here."""
     root = str(Path(root).expanduser().resolve())
-    source = (WorkingTreeSource if WorkingTreeSource.is_git_worktree(root) else LocalDirectorySource)(root, file_filter)
+    file_filter = file_filter or SourceFilter()
+    skipped = effective_excluded_dirs(_NOT_ITS_CODE)
     files: Counter[str] = Counter()
-    for path in source._iter_candidate_files():
-        rel = path.relative_to(root).as_posix()
+    for rel in _file_names(root, file_filter, commit):
         package = plugins.PLUGIN_PACKAGES.get(PurePosixPath(rel).suffix)
-        if package and not _NOT_ITS_CODE.intersection(rel.split("/")[:-1]) and source._filter.allows(rel):
-            files[package] += 1
+        if not package or skipped.intersection(rel.split("/")[:-1]) or not file_filter.allows(rel):
+            continue
+        if generated.detection_enabled() and generated.is_generated(rel, b""):  # by its name alone
+            continue
+        files[package] += 1
     needed = max(1, min(_MIN_FILES, _MIN_SHARE * files.total()))
     return [tool for tool in TOOLS if files[tool.package] >= needed and not tool.found(root)]
+
+
+def _file_names(root: str, file_filter: SourceFilter, commit: str | None) -> list[str]:
+    if commit is not None:
+        refuse_option_like(commit)
+        return git.Repo(root).git.ls_tree("-r", "--name-only", "-z", commit).split("\0")
+    source = (WorkingTreeSource if WorkingTreeSource.is_git_worktree(root) else LocalDirectorySource)(root, file_filter)
+    return [path.relative_to(root).as_posix() for path in source._iter_candidate_files()]
 
 
 def install(tool: DeepTool, root: str | Path) -> str | None:
@@ -153,14 +176,15 @@ def for_agent(root: str) -> dict | None:
         return None
     listed = []
     for tool in tools:
-        entry = {"language": tool.language, "tool": tool.name, "install": tool.command}
+        entry = {"language": tool.language, "tool": tool.name, "install": tool.command,
+                 "run_in": "the repository" if tool.in_repo else "an empty folder"}  # as `install` does
         if tool.installer(root) is None:
             entry["needs_first"] = tool.install[0]
         listed.append(entry)
     return {
         "ask_user": ("Calls in these languages are linked by name only, so some callers can be missing. Ask the user "
                      "whether to install these tools for exact links, and install nothing without a yes. After a yes, "
-                     f"run the `install` commands in {root} and call index_repository again. After a no, go on: "
-                     "the graph works as it is."),
+                     "run each `install` command in the folder its `run_in` says, and call index_repository again. "
+                     "After a no, go on: the graph works as it is."),
         "tools": listed,
     }
