@@ -461,7 +461,11 @@ Runs the whole test suite with each test's coverage recorded apart, then ingests
 normally runs (its dependencies installed), on the commit the graph is at. Runners come from
 `.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
-`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+`go.mod`; each package's test binary built once, each test run alone; a test that starts its own
+test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
+in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
+it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
+platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
 `package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
@@ -471,7 +475,22 @@ coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/co
 file's Module node is the test, and the code a file runs as it loads (a module of constants) is
 covered through its own Module node: a change there selects the test files that loaded it. A
 changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
-`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+`__tests__/`). A Jest run that records no coverage for any test file that passed stops the recording
+with an error. That is a setup where Jest's coverage doesn't reach the tests: a custom `runner`
+(`jest-light-runner` runs native ESM without Jest's instrumentation) or a `transform` that skips
+babel-jest. **Jest without its coverage:** record each test file under c8 (Node's own V8 coverage,
+written as LCOV) with a command runner:
+
+```toml
+[[runner]]
+name = "jest"
+kind = "command"
+list = "npx jest --listTests"            # absolute paths: read as repository-relative test files
+run = "npx c8 -r lcovonly -o {coverage_out}.d --temp-directory {coverage_out}.t npx jest --ci --runTestsByPath {id}; s=$?; mv {coverage_out}.d/lcov.info {coverage_out}; exit $s"
+format = "lcov"
+```
+
+**Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
 the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
 engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
 test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of
@@ -568,7 +587,10 @@ built application with `--filter-class`, the project's own `TestingPlatformComma
 `args`), with a JUnit report (`--report-xunit-junit`). Coverage comes from Microsoft's
 [`dotnet-coverage`](https://learn.microsoft.com/dotnet/core/additional-tools/dotnet-coverage): before
 the runs, `dotnet-coverage instrument` rewrites every assembly the test projects build (each needs its
-symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS) and covers
+symbols, a `.pdb`), and every assembly with symbols in the output folder of any other application
+the repository builds (a `bin/` folder holding a `*.runtimeconfig.json`, of the runner's `framework`
+when it names one): a test that starts one as a process (a server, an older version of a service)
+is then measured in that process too. This needs no profiler (there is none for arm64 Linux or macOS) and covers
 optimized builds too. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
 is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
@@ -592,6 +614,12 @@ only the tests the query's traits match and runs each class with `--filter-query
 /*/<namespace>/<class>/<traits>` (xUnit takes no simple filter beside a query, so a project whose own
 arguments use one is refused). Runners whose queries split one class between them record it in parts: record them together (one recording, or shards merged with `--merge`), not each into the graph alone, which would keep only the last part. Only xUnit v3 is supported (VSTest projects and other frameworks are
 not yet).
+
+**Build-time code.** A Roslyn source generator or analyzer runs inside the compiler, so no test's coverage names its code. A change to one runs the whole suite (`run_all`, "a build-time code generator/analyzer"), as a build file does. A project counts as one when it says `<IsRoslynComponent>true</IsRoslynComponent>`, when it packs its assembly under `analyzers/`, or when a project or MSBuild file references it with `OutputItemType="Analyzer"`. Sources it links in with `<Compile Include="../Shared/X.cs">` count too.
+
+A process started from an application the repository doesn't build in place (one copied elsewhere
+first, or built during the test) runs code no recording measures. If a suite does that, a fallback
+is to list its classes in `always` so that they run on every change.
 
 **Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
 state across processes through a persistent store (a database or file that whichever class runs

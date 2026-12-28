@@ -135,6 +135,105 @@ def test_go_a_skipped_test_has_no_time(tmp_path):
     assert list(res.durations) == [".::TestOne"]
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_a_skipped_test_is_unmeasured(tmp_path):
+    """A test that skips here (a flag, a platform) never ran what it tests: it runs on every change."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tOne()\n}\n\n'
+                       'func TestSkip(t *testing.T) {\n\tt.Skip("needs a flag")\n}\n\n'
+                       'func TestSuite(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n}\n\n'
+                       'func TestMixed(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n'
+                       '\tt.Run("b", func(t *testing.T) { One() })\n}\n\n'
+                       'func TestNestedSkip(t *testing.T) {\n\tt.Run("g", func(t *testing.T) {\n'
+                       '\t\tt.Run("a", func(t *testing.T) { t.Skip() })\n\t})\n}\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and sorted(res.unmeasured) == [".::TestNestedSkip", ".::TestSkip", ".::TestSuite"]
+    assert sorted(res.measured) == [".::TestMixed", ".::TestOne"]
+
+
+_REEXEC_TEST = """package m
+
+import (
+	"bufio"
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AS_TOOL") == "nest" {  // starts itself once more and kills that one
+		killOne()
+		os.Exit(0)
+	}
+	if os.Getenv("AS_TOOL") != "" {
+		Two()
+		if os.Getenv("AS_TOOL") == "hang" {
+			os.Stdout.WriteString("ready\\n")
+			select {}
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// the test binary started again as the program under test, which exits
+func TestTool(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=1")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func killOne() {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=hang")
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		panic(err)
+	}
+	bufio.NewReader(out).ReadString('\\n')  // it ran Two()
+	cmd.Process.Kill()
+	cmd.Wait()
+}
+
+// ... which the test kills: what it ran is lost
+func TestKilled(t *testing.T) { killOne() }
+
+// a child that exits, having killed a child of its own: what the grandchild ran is lost
+func TestNested(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=nest")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlain(t *testing.T) { One() }
+"""
+
+
+@pytest.mark.skipif(not shutil.which("go") or not shutil.which("bash") or os.name == "nt",
+                    reason="needs go and bash (without bash, every relaunched child leaves its test unrecorded)")
+def test_go_a_test_binary_started_again_by_its_test_is_measured(tmp_path):
+    """A test that starts its own test binary again as the program under test (a TestMain that runs
+    main()): what the child ran is the test's; a child the test killed wrote nothing, so the test
+    runs on every change."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n",
+        "lib_test.go": _REEXEC_TEST,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.failed == []
+    assert 8 in res.coverage[".::TestTool"]["lib.go"]       # Two()'s body, run by the child
+    assert 8 not in res.coverage[".::TestPlain"].get("lib.go", set())
+    assert sorted(res.unrecorded) == [".::TestKilled", ".::TestNested"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
     """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library
@@ -1665,6 +1764,32 @@ def test_vitest_a_run_level_error_fails_the_file(tmp_path):
 
 
 @_POSIX_ONLY
+def test_jest_that_records_no_coverage_at_all_is_an_error(tmp_path):
+    """Every file passed and none recorded a line (jest-light-runner: Jest's coverage never reaches
+    the tests): not ingested, with the way out named. A failed file's empty coverage doesn't count."""
+    blank = _FAKE_JEST.replace('"coverage": {src: {\n            "path": src, "statementMap": {"0": {"start": {"line": n + 1}}}, "s": {"0": 1}}}}',
+                               '"coverage": {src: {"path": src, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 0}}}}')
+    assert blank != _FAKE_JEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": blank})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    with pytest.raises(ValueError, match="recorded no coverage for any of them.*Jest without its coverage"):
+        test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+    # every file that didn't fail had all its tests skipped: they ran nothing, no sign either
+    skipped = blank.replace('"failed": t.endswith("b.test.js"),', '"failed": t.endswith("b.test.js"), "skipped": True, "passing": 0,')
+    (tmp_path / "fakejest.py").write_text(skipped)
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"]
+    (tmp_path / "fakejest.py").write_text(blank)
+    # only the failing file ran: its empty coverage is no sign of a setup that records nothing
+    runner.want, runner.subset = (lambda rid: rid == "src/b.test.js"), True
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"]
+
+
+@_POSIX_ONLY
 def test_jest_an_exit_the_files_dont_explain_is_an_error(tmp_path):
     """Every file passed but jest exited non-zero (a globalTeardown that threw): not ingested."""
     exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'
@@ -2570,6 +2695,65 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
 
 
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_a_process_a_test_starts_from_another_application_is_measured(tmp_path):
+    """A test that starts another application the repository builds (a server) as a process of its
+    own: that application's assemblies are instrumented too, so what the process runs is the class's."""
+    proj = tmp_path / "proj"
+    files = {k: v for k, v in _DOTNET.items() if k in ("Lib/Calc.cs", ".auryn/tests.toml")}
+    files["Tests/Tests.csproj"] = _DOTNET["Tests/Tests.csproj"]
+    files["Server/Server.csproj"] = """\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Lib/Calc.cs" Link="Calc.cs" />
+  </ItemGroup>
+</Project>
+"""
+    files["Server/Program.cs"] = "System.Console.WriteLine(Demo.Calc.Sub(3, 1));\n"
+    files["Tests/StartsTest.cs"] = """\
+using System.Diagnostics;
+using Xunit;
+
+namespace Demo.Tests;
+
+public class StartsTest
+{
+    [Fact]
+    public void ServerSubtracts()
+    {
+        var dir = System.AppContext.BaseDirectory;
+        var server = System.IO.Path.GetFullPath(System.IO.Path.Combine(dir, "../../../../Server/bin/Debug/net8.0/Server.dll"));
+        var p = Process.Start(new ProcessStartInfo("dotnet", $"\\"{server}\\"") { RedirectStandardOutput = true })!;
+        var output = p.StandardOutput.ReadToEnd().Trim();
+        p.WaitForExit();
+        Assert.Equal("2", output);
+    }
+}
+"""
+    _write(proj, files)
+    for target in ("Server", "Tests"):
+        build = subprocess.run(["dotnet", "build", target, "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+        if build.returncode != 0 and "NU1301" in build.stdout + build.stderr:
+            pytest.skip("NuGet is unreachable")
+        assert build.returncode == 0, build.stdout + build.stderr
+    server = next((proj / "Server" / "bin").rglob("Server.dll"))
+    before = server.read_bytes()
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    t = "Tests/StartsTest.cs::StartsTest"
+    assert {11, 12, 13} <= res.coverage[t]["Lib/Calc.cs"]  # Sub, run by the server process only
+    assert server.read_bytes() == before  # put back, as the test application's are
+    # a server without its symbols would run unmeasured: the recording says so, as for a test project
+    server.with_suffix(".pdb").unlink()
+    res = test_collect.collect(str(proj))
+    assert any("no debug symbols (.pdb) beside Server.dll" in e for e in res.errors), res.errors
+
+
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
     from auryn.core import dotnet_tools
     a, b, c = tmp_path / "x" / "Lib.dll", tmp_path / "y" / "Lib.dll", tmp_path / "y" / "Other.dll"
@@ -3009,3 +3193,20 @@ public class SlicedTest
     with pytest.raises(ValueError, match="query"):
         _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nquery = "Suite=BVT"\n'})
         test_collect.runners(str(proj))
+
+
+def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
+    """Every application's output folder below a project's bin/, of the framework its runtimeconfig names."""
+    cfg = lambda tfm: '{"runtimeOptions": {"tfm": "%s"}}' % tfm
+    for f, text in (("packages/Server/Server.csproj", ""), ("packages/Server/bin/Debug/net8.0/Server.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/Svc.csproj", ""), ("src/Svc/bin/Release/net8.0/linux-x64/publish/Svc.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/bin/Release/net9.0/Svc.runtimeconfig.json", cfg("net9.0")),
+                    ("src/Flat/Flat.csproj", ""), ("src/Flat/bin/Debug/Flat.runtimeconfig.json", cfg("net8.0")),  # no framework folder
+                    ("src/Lib/Lib.csproj", ""), ("src/Lib/bin/Debug/net8.0/Lib.dll", ""),
+                    ("node_modules/X/X.csproj", ""), ("node_modules/X/bin/Debug/net8.0/X.runtimeconfig.json", cfg("net8.0"))):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text(text)
+    rel = lambda fw: sorted(os.path.relpath(p, tmp_path).replace(os.sep, "/") for p in dotnet_tools.app_folders(str(tmp_path), fw))
+    assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
+    assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
+    assert rel("net9.0-windows") == ["src/Svc/bin/Release/net9.0"]  # its runtimeconfig names net9.0
