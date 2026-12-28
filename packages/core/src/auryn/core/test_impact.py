@@ -204,6 +204,12 @@ def is_go_test_id(rid: str) -> bool:
     return m is not None and not _SOURCE_FILE.search(m.group(1))
 
 
+def _by_case(cases: bool, tids) -> bool:
+    """Whether a test with one runner id is selected by its cases: with `cases` (a runner that runs a
+    case alone, a pytest plugin's), or a Go test's (`-run`/`-skip` name its subtests)."""
+    return len(tids or ()) == 1 and (cases or is_go_test_id(tids[0]))
+
+
 def _go_subtest(rid: str) -> re.Match | None:
     m = _GO_SUBTEST.fullmatch(rid)
     return m if m is not None and not _SOURCE_FILE.search(m.group(1).split("::", 1)[0]) else None
@@ -4741,7 +4747,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         that's not every one of them. A Go test's subtests always (a go runner's `subtests`): its
         runner (`tests-for --go-args`) runs the subtests no recording saw too."""
         tids = list(tids or ())
-        if not ((cases or (len(tids) == 1 and is_go_test_id(tids[0]))) and kept and only is not None and len(tids) == 1):
+        if not (_by_case(cases, tids) and kept and only is not None):
             return tids
         kept = list(kept)
         case_lists[tids[0]] = kept
@@ -5461,7 +5467,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
             "RETURN t.id, t.test_ids, t._cases, t._failed_cases, t._failed_ids").result_set:
         if in_project(tid, project):
-            if cases and kept and failed_cases and len(tids or ()) == 1:  # the failed cases, by id
+            if _by_case(cases, tids) and kept and failed_cases:  # the failed cases, by id
                 case_lists[tids[0]] = list(kept)  # (one since removed names nothing the runner has)
                 sel.add([with_case(tids[0], c) for c in failed_cases], "failed last run")
             else:  # the ids that failed, not an inherited test's every class
@@ -5474,7 +5480,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "MATCH (t:Entity) WHERE t.is_test = true AND t._skipped_cases IS NOT NULL "
             "RETURN t.id, t.test_ids, t._cases, t._skipped_cases").result_set:
         if in_project(tid, project):
-            if cases and kept and len(tids or ()) == 1:
+            if _by_case(cases, tids) and kept:
                 case_lists[tids[0]] = list(kept)
                 sel.add([with_case(tids[0], c) for c in late], "skipped when recorded")
             else:

@@ -1476,3 +1476,31 @@ def test_tests_for_selects_go_subtests_and_runs_them(monkeypatch, graph, tmp_pat
     assert args == [[".", "-run", "^(TestPlain|TestSuite)$", "-skip", "^TestSuite$/^TestA$"]]
     tests, out, args = select("return 0", "return 7")
     assert tests == [".::TestSuite"] and args == [[".", "-run", "^(TestSuite)$"]] and out["selected_tests"] == 2
+
+
+def test_a_go_subtest_skipped_or_failed_when_recorded_runs_alone(monkeypatch, graph, tmp_path):
+    """A subtest that skipped (or failed) when recorded runs on every change until a run sees it pass:
+    that subtest, not its whole test."""
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.23\n")
+    (root / "lib.go").write_text("package m\n\nfunc A() int {\n\treturn 1\n}\n\nfunc B() int {\n\treturn 2\n}\n")
+    (root / "lib_test.go").write_text('package m\n\nimport "testing"\n\nfunc TestSuite(t *testing.T) {\n'
+                                      '\tt.Run("TestA", func(t *testing.T) { A() })\n'
+                                      '\tt.Run("TestB", func(t *testing.T) { B() })\n'
+                                      '\tt.Run("TestC", func(t *testing.T) { t.Skip() })\n'
+                                      '\tt.Run("TestD", func(t *testing.T) { B() })\n}\n')
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestSuite/TestA": {"lib.go": {4}}, ".::TestSuite/TestB": {"lib.go": {8}},
+                                        ".::TestSuite/TestC": {"lib.go": set()}, ".::TestSuite/TestD": {"lib.go": {8}}},
+                                complete=True, failed=[".::TestSuite/TestD"], skipped_cases=[".::TestSuite/TestC"])
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "README.md").write_text("docs\n")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert sorted(out["tests"]) == [".::TestSuite/TestC", ".::TestSuite/TestD"], out["tests"]
+    assert out["go_args"] == [[".", "-run", "^(TestSuite)$", "-skip", "^TestSuite$/^TestA$|^TestSuite$/^TestB$"]]
