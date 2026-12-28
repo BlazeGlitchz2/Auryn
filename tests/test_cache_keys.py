@@ -4,6 +4,7 @@ For a local directory uv rebuilds only when a cache key changes, and its default
 `pyproject.toml` alone: `uv tool install --force .` then installs the old code after an edit.
 """
 
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -27,7 +28,10 @@ def test_a_commit_or_a_metadata_edit_rebuilds(folder):
 @pytest.mark.parametrize("folder", PACKAGES, ids=lambda p: p.name)
 def test_an_edit_to_any_shipped_file_rebuilds(folder):
     watched = {p for key in _keys(folder) if "file" in key for p in folder.glob(key["file"])}
-    shipped = {p for p in (folder / "src").rglob("*") if p.is_file() and "__pycache__" not in p.parts}
+    # Not what git ignores: `__pycache__`, and the C# extractor's local `bin/` and `obj/`, never ship.
+    listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src"], cwd=folder,
+                            check=True, capture_output=True, text=True, encoding="utf-8").stdout.splitlines()
+    shipped = {folder / name for name in listed if (folder / name).is_file()}
     assert shipped
     missing = sorted(str(p.relative_to(folder)) for p in shipped - watched)
     assert not missing, "add their file type to cache-keys in every packages/*/pyproject.toml"
