@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from mcp.client import Client
@@ -60,6 +61,19 @@ def test_named_edge_types_are_followed(falkordb_connection, graph):
     text = _related(create_server(falkordb_connection, graph.name), node_id="p", edge_types=["IMPORTS"])
     assert text.startswith("IMPORTS links (in) of pkg") and "30 nodes in 30 files" in text
     assert "not followed" not in text  # the caller chose the links
+
+
+def test_the_links_not_followed_are_listed_in_one_order():
+    # Equal counts come back from the graph in any order, and the same question should get the same text.
+    class Links:
+        def ro_query(self, *_args, **_kwargs):
+            return SimpleNamespace(result_set=self.rows)
+
+    links = Links()
+    links.rows = [("IMPORTS", 3), ("HAS_FUNCTION", 1), ("DEFINES", 1)]
+    first = compact._other_links(links, "n", "in")
+    links.rows = [("DEFINES", 1), ("HAS_FUNCTION", 1), ("IMPORTS", 3)]
+    assert first == compact._other_links(links, "n", "in") and "IMPORTS 3, DEFINES 1, HAS_FUNCTION 1 --" in first
 
 
 def test_nothing_is_cut(falkordb_connection, graph):

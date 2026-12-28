@@ -775,7 +775,8 @@ def _other_links(graph, node_id: str, direction: str) -> str | None:
                 counts[str(t)] += int(n)
     if not counts:
         return None
-    listed = ", ".join(f"{t} {n}" for t, n in counts.most_common(6))
+    most = sorted(counts.items(), key=lambda c: (-c[1], c[0]))  # by name too: equal counts come back in any order
+    listed = ", ".join(f"{t} {n}" for t, n in most[:6])
     return f"other links here, not followed: {listed} -- pass edge_types=[...] to follow them"
 
 
