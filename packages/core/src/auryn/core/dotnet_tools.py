@@ -360,7 +360,8 @@ def _method_decl(attrs: list[tuple[str, str]], strings: list[str]) -> _Decl:
 
 
 _NAMESPACE = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])")
-_USING = re.compile(r"^\s*(global\s+)?using\s+(?!static\b)([\w.]+)\s*;", re.M)
+_USING = re.compile(r"(?:^|(?<=[;{}]))\s*(global\s+)?using\s+(?!static\b)([\w.]+)\s*;", re.M)
+_ALIAS = re.compile(r"(?:^|(?<=[;{}]))\s*(global\s+)?using\s+(\w+)\s*=", re.M)
 
 
 def _parents(ns: str) -> list[str]:
@@ -381,7 +382,7 @@ class StaticSkips:
 
     def __init__(self, root: str):
         # (project, container, name) -> bases [(name, scopes)], {method: declaration}
-        self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]]]], dict[str, _Decl]]] = {}
+        self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]] | None]], dict[str, _Decl]]] = {}
         self.by_name: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
         self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}  # (path, nesting) -> type
         files = []
@@ -402,12 +403,16 @@ class StaticSkips:
                         continue
                     files.append((f"{rel}/{name}" if rel else name, projects[rel], *_scan(text)))
         global_usings: dict[str, set[str]] = defaultdict(set)
+        global_aliases: dict[str, set[str]] = defaultdict(set)
         for _, project, code, _ in files:
             global_usings[project].update(m.group(2) for m in _USING.finditer(code) if m.group(1))
+            global_aliases[project].update(m.group(2) for m in _ALIAS.finditer(code) if m.group(1))
         for path, project, code, strings in files:
-            self._read(path, project, code, strings, sorted(global_usings[project]))
+            aliases = global_aliases[project] | {m.group(2) for m in _ALIAS.finditer(code)}
+            self._read(path, project, code, strings, sorted(global_usings[project]), aliases)
 
-    def _read(self, path: str, project: str, code: str, strings: list[str], global_usings: list[str]) -> None:
+    def _read(self, path: str, project: str, code: str, strings: list[str], global_usings: list[str],
+              aliases: set[str] = frozenset()) -> None:
         close: dict[int, int] = {}  # each `{`'s matching `}`
         stack: list[int] = []
         for k, ch in enumerate(code):
@@ -438,7 +443,11 @@ class StaticSkips:
                 # `namespace A.B` is A.B, then A, each before what encloses the declaration
                 for k in range(len(parts), len(outer.split(".")) if outer else 0, -1):
                     steps.append([".".join(parts[:k])])
-                steps.append([u for p, u in usings if o < p < c])
+                # the `using`s declared in this declaration itself, not in one nested in it
+                # (a name a `using` in `namespace N` imports may be N's own: `N.Support` before `Support`)
+                steps.append([f"{q}.{u}" if q else u for p, u in usings
+                              if o < p < c and not any(o < d[0] < p < d[1] for d in decls)
+                              for q in _parents(names[i])])
             steps.append([""])
             steps.append([u for p, u in usings if not any(d[0] < p < d[1] for d in decls)] + global_usings)
             return ns, [s for s in steps if s]
@@ -448,6 +457,14 @@ class StaticSkips:
             o = m.end() - 1
             bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip() for b in _split_top(m.group(2) or "")]
             spans.append((o, close.get(o, len(code)), m.group(1), [b for b in bases if b]))
+        # `#if` ... `#endif` regions: a type declared in one may not be compiled (its skips are unknown)
+        regions, depth_at = [], []
+        for m in re.finditer(r"^[ \t]*#[ \t]*(if|endif)\b", code, re.M):
+            if m.group(1) == "if":
+                depth_at.append(m.start())
+            elif depth_at:
+                regions.append((depth_at.pop(), m.start()))
+        regions += [(a, len(code)) for a in depth_at]
         owners = []
         for o, c, name, bases in spans:
             nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
@@ -458,6 +475,9 @@ class StaticSkips:
             got = self.types.setdefault(key, ([], {}))
             for written in bases:
                 qualifier, _, simple = written.rpartition(".")
+                if (qualifier.split(".")[0] if qualifier else simple) in aliases:  # `using Base = X.Base;`
+                    got[0].append((simple, None))  # not resolved: unknown
+                    continue
                 where = [[f"{s}.{qualifier}" if s else qualifier for s in step] for step in steps] if qualifier else steps
                 if (simple, where) not in got[0]:
                     got[0].append((simple, where))
@@ -468,11 +488,16 @@ class StaticSkips:
             if owner is None:
                 continue
             decl = _method_decl(_attributes(m.group(1)), strings)
+            start = max(code.rfind(ch, 0, m.start(1)) for ch in ";{}")
+            if "#" in code[start + 1:m.start(3)]:  # a preprocessor directive among its attributes: unknown
+                decl = _Decl(attributed=True, conditional=True)
             if not m.group(1) and code[:m.start(2)].rstrip().endswith("]"):
                 decl = _Decl(attributed=True, conditional=True)  # attributes it couldn't read: unknown
             if not decl.test and not decl.attributed and "override" not in m.group(2):
                 continue
             methods = self.types[owner[1]][1]
+            if any(a < owner_at < b for a, b in regions for owner_at in [m.start(3)]):
+                decl = _Decl(attributed=True, conditional=True)  # compiled or not by the build's symbols
             methods[m.group(3)] = _merge(methods.get(m.group(3)), decl)
 
     def _bind(self, project: str, simple: str, where: list[list[str]]) -> list[tuple[str, str, str]]:
@@ -498,6 +523,8 @@ class StaticSkips:
             return [decl] if decl.test else None  # attributes, none of them a test's: can't tell
         found: list[_Decl] = []
         for simple, where in bases:
+            if where is None:
+                return None
             got = [self._declarations(k, method, seen) for k in self._bind(key[0], simple, where)]
             if any(g is None for g in got):
                 return None
