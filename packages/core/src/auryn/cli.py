@@ -857,6 +857,8 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         done = "resynced" if plan[0] == "resync" and not new_backend else "indexed"
         _say(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
              f"{_shell_command(['auryn', *plan[2]])}")
+        for tool in wanted_tools:  # their yes came before the database was known to be missing
+            _say(f"Not installed either, for exact {tool.language} call links: {_install_hint(plan[1], tool)}")
     elif index and plan is not None:
         installed = _install_deep_tools(plan[1], wanted_tools)
         state = _index_repo(repo, plan, wait, new_backend=new_backend)
@@ -920,6 +922,20 @@ def _can_ask() -> bool:
         return sys.stdin.isatty()
     except (AttributeError, ValueError):  # no input at all, or a closed one
         return False
+
+
+def _can_ask_in_view() -> bool:
+    """_can_ask, for a question that the user doesn't expect: the output is a terminal too, since one
+    that goes to a file or a pipe leaves the command waiting for an answer nobody knows of, and the
+    command runs in the foreground, since a background job that reads is stopped."""
+    if not _can_ask() or not sys.stdout.isatty():
+        return False
+    if not hasattr(os, "tcgetpgrp"):  # Windows: it has no background jobs of this kind
+        return True
+    try:
+        return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except OSError:  # a terminal that is not this session's own (some containers): it stops no job
+        return True
 
 
 def _index_plan(repo) -> tuple[str, str, list[str]]:
@@ -1276,7 +1292,7 @@ def _ask_deep_tools(root, tools: list) -> list:
     answer, nor about a tool whose installer (`go`, `rustup`, `npm`) this machine doesn't have."""
     from auryn.core.app_config import decline_tool, load_config
 
-    if not tools or not _can_ask():
+    if not tools or not _can_ask_in_view():
         return []
     declined = load_config().declined_tools
     wanted = []
@@ -1316,13 +1332,22 @@ def _offer_deep_tools(root, deep: str, filters: dict | None = None, commit: str 
     return [t for t in tools if t not in installed]
 
 
+def _install_hint(root, tool) -> str:
+    """The missing `tool` and the command that installs it for the repo at `root`, with what the command needs."""
+    needs = []
+    if tool.installer(str(root)) is None:
+        needs.append(f"it needs `{tool.install[0]}`, which is not on PATH")
+    if tool.in_repo:
+        needs.append(f"run it in {root}")
+    return f"{tool.name}{f' ({', and '.join(needs)})' if needs else ''}:  {tool.command}"
+
+
 def _echo_missing_deep_tools(root, tools: list, again: str = "Then run this command again.") -> None:
     """Say which languages of the graph just built have calls linked by name only, for want of `tools`,
     and what makes them exact."""
     for tool in tools:
-        first = "" if tool.installer(str(root)) else f" (it needs `{tool.install[0]}`, which is not on PATH)"
-        click.echo(f"{tool.language} calls are linked by name only, so some callers can be missing. For exact links, "
-                   f"install {tool.name}{first}:  {tool.command}")
+        _say(f"{tool.language} calls are linked by name only, so some callers can be missing. For exact links, "
+             f"install {_install_hint(root, tool)}")
     if tools:
         _say(again)
 

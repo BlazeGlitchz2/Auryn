@@ -441,14 +441,16 @@ def register_repo(reg: RepoRegistration) -> None:
 
 
 def unregister_repo(local_dir: str) -> RepoRegistration | None:
-    """Remove and return a repo registration by local_dir (None if it wasn't registered), and the tools
-    declined for it. Locked read-modify-write so a concurrent config update isn't clobbered."""
+    """Remove and return a repo registration by local_dir (None if it wasn't registered). The tools declined
+    for it go in both cases: the no comes before the ingest that registers the repo, which can fail. Locked
+    read-modify-write so a concurrent config update isn't clobbered."""
     with _config_lock():
         cfg = load_config()
         match = next((r for r in cfg.repos if r.local_dir == local_dir), None)
-        if match is not None:
-            save_config(replace(cfg, repos=tuple(r for r in cfg.repos if r.local_dir != local_dir),
-                                declined_tools=tuple(d for d in cfg.declined_tools if d[0] != local_dir)))
+        left = replace(cfg, repos=tuple(r for r in cfg.repos if r.local_dir != local_dir),
+                       declined_tools=tuple(d for d in cfg.declined_tools if d[0] != local_dir))
+        if left != cfg:
+            save_config(left)
     return match
 
 

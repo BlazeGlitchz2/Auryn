@@ -148,10 +148,15 @@ The deep pass of Go, Rust and TypeScript/JavaScript needs a tool Auryn doesn't s
 `ingest` asks before it builds the graph whether to install it, and shows the command it would run
 (`go install …`, `rustup component add rust-analyzer`, `npm install -g …`):
 - Yes installs the tool, and the graph gets its exact links. If the install fails, the graph is built without it.
-- No is remembered for that repo. The command is still shown after the ingest.
-- Without a terminal (CI, a script) nothing is asked or installed; the command is only shown.
-- It asks about a language that is at least a tenth of the repo's code files, or 50 files. It doesn't
-  ask when `go`, `rustup` or `npm` itself is missing.
+- No is remembered for that repo. The command is still shown after the ingest. To be asked again, delete
+  the repo's entry under `[declined_tools]` in `~/.auryn/config.toml`. `auryn forget` deletes it together
+  with the repo's graph.
+- Nothing is asked or installed without a terminal (CI, a script), with the output in a file or a pipe
+  (`> ingest.log`, `| tee`), or in the background (`&`). The command is only shown.
+- When an agent builds the graph, it asks you in the chat. Only a no given in a terminal is remembered, so
+  another session can ask again.
+- It asks about a language that is at least a tenth of the repo's code files, or 50 files. Generated files
+  don't count. It doesn't ask when `go`, `rustup` or `npm` itself is missing.
 
 Once a tool is installed by hand, run `ingest` again: an unchanged repo then gets only its deep pass.
 `auryn install` asks the same before its first index. When an agent builds the graph

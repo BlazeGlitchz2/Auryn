@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 
 
 class ScipIndexerUnavailable(RuntimeError):
@@ -46,11 +47,35 @@ def is_inside(path: str, root: str) -> bool:
 
 def go_bin_folders() -> tuple[str, ...]:
     """Where `go install` puts a program: GOBIN, else the first GOPATH folder's `bin`, else `~/go/bin`. Go puts
-    it on nobody's PATH, so a tool just installed there would not be found. (A GOBIN set with `go env -w` is
-    not seen here: only a run of `go` could tell.)"""
-    folder = os.environ.get("GOBIN") or os.path.join(
-        os.environ.get("GOPATH", "").split(os.pathsep)[0] or os.path.expanduser("~/go"), "bin")
+    it on nobody's PATH, so a tool just installed there would not be found. Both settings are read as `go`
+    reads them, the environment first and then what `go env -w` saved. `go` itself is not asked: this runs
+    on every sync, and a `go` started here could be the indexed repo's own, or download a toolchain."""
+    saved = _saved_go_settings()
+    folder = os.environ.get("GOBIN") or saved.get("GOBIN") or os.path.join(
+        (os.environ.get("GOPATH") or saved.get("GOPATH", "")).split(os.pathsep)[0] or os.path.expanduser("~/go"), "bin")
     return (folder,) if os.path.isabs(folder) else ()  # a relative one would be looked up in the indexed repo
+
+
+def _saved_go_settings() -> dict[str, str]:
+    """The GOBIN and GOPATH that `go env -w` saved: in the file GOENV names (`off` for none), else in `go/env`
+    in the user's configuration folder."""
+    file = os.environ.get("GOENV")
+    if not file:
+        if sys.platform == "win32":
+            folder = os.environ.get("APPDATA", "")
+        elif sys.platform == "darwin":
+            folder = os.path.expanduser("~/Library/Application Support")
+        else:
+            folder = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        file = os.path.join(folder, "go", "env")
+    if file == "off" or not os.path.isabs(file):
+        return {}
+    try:
+        with open(file, encoding="utf-8", errors="replace") as lines:
+            pairs = [line.rstrip("\r\n").partition("=") for line in lines]
+    except OSError:  # nothing was ever saved
+        return {}
+    return {name: value for name, _, value in pairs if name in ("GOBIN", "GOPATH")}
 
 
 def find_on_path(which: str, folders: tuple[str, ...] = ()) -> str | None:

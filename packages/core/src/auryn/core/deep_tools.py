@@ -21,8 +21,9 @@ import logging
 import os
 import subprocess
 import tempfile
-from collections import Counter
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -127,12 +128,13 @@ a Python project with one script for its web page is not asked about a TypeScrip
 def missing(root: str | Path, file_filter: SourceFilter | None = None, commit: str | None = None) -> list[DeepTool]:
     """The tools a deep pass over the repo at `root` needs and won't find. It goes by the names of the files
     an ingest with `file_filter` would take, those of `commit` when the ingest is of one and not of the
-    folder, and reads none of them. An indexer the user points Auryn at by an environment variable is
-    theirs to set up, so it is never missing here."""
+    folder. Only of a language whose tool is missing it reads the start of some files (see _has_code). An
+    indexer the user points Auryn at by an environment variable is theirs to set up, so it is never
+    missing here."""
     root = str(Path(root).expanduser().resolve())
     file_filter = file_filter or SourceFilter()
     skipped = effective_excluded_dirs(_NOT_ITS_CODE)
-    files: Counter[str] = Counter()
+    files: defaultdict[str, list[str]] = defaultdict(list)
     for rel in _file_names(root, file_filter, commit):
         package = plugins.PLUGIN_PACKAGES.get(PurePosixPath(rel).suffix)
         folders = rel.split("/")[:-1]
@@ -142,9 +144,45 @@ def missing(root: str | Path, file_filter: SourceFilter | None = None, commit: s
             continue
         if generated.detection_enabled() and generated.is_generated(rel, b""):  # by its name alone
             continue
-        files[package] += 1
-    needed = max(1, min(_MIN_FILES, _MIN_SHARE * files.total()))
-    return [tool for tool in TOOLS if files[tool.package] >= needed and not tool.found(root)]
+        files[package].append(rel)
+    needed = max(1, min(_MIN_FILES, _MIN_SHARE * sum(map(len, files.values()))))
+    return [tool for tool in TOOLS if len(files[tool.package]) >= needed and not tool.found(root)
+            and _has_code(root, files[tool.package], needed, commit)]
+
+
+def _has_code(root: str, names: list[str], needed: float, commit: str | None) -> bool:
+    """Whether at least `needed` of the files `names` are not generated, going by their first lines too, as
+    the ingest does. It reads no more files than that takes: in most repos, as many as are needed."""
+    if not generated.detection_enabled():
+        return True
+    found = 0
+    with closing(_heads(root, names, commit)) as heads:
+        for rel, head in heads:
+            found += generated.is_generated(rel, head) is None
+            if found >= needed:
+                return True
+    return False
+
+
+def _heads(root: str, names: list[str], commit: str | None) -> Iterator[tuple[str, bytes]]:
+    """Each of the files `names` with its first bytes, in `commit` if given. One that can't be read, or that
+    a symlink puts outside the repo, is left out: the ingest doesn't take it either."""
+    if commit is None:
+        for rel in names:
+            path = os.path.join(root, rel)
+            try:
+                if is_inside(path, root):
+                    with open(path, "rb") as file:
+                        yield rel, file.read(generated.HEAD_BYTES)
+            except OSError:
+                continue
+        return
+    with git.Repo(root) as repo:
+        tree = repo.commit(commit).tree
+        for rel in names:
+            item = tree / rel
+            if item.type == "blob":  # a submodule's folder can be called `three.js`
+                yield rel, item.data_stream.read(generated.HEAD_BYTES)
 
 
 def _file_names(root: str, file_filter: SourceFilter, commit: str | None) -> list[str]:
@@ -197,6 +235,7 @@ def for_agent(root: str) -> dict | None:
         "ask_user": ("Calls in these languages are linked by name only, so some callers can be missing. Ask the user "
                      "whether to install these tools for exact links, and install nothing without a yes. After a yes, "
                      "run each `install` command in the folder its `run_in` says, and call index_repository again. "
-                     "After a no, go on: the graph works as it is."),
+                     "After a no, go on: the graph works as it is. Auryn itself remembers only a no given in a "
+                     "terminal, so don't ask again in this conversation."),
         "tools": listed,
     }
