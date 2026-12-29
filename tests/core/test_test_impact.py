@@ -2043,7 +2043,8 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
         "packages/a/src/a.test.ts", "packages/a/src/more.test.ts", "packages/b/src/b.test.ts"]
     # a function of the workspace runs once per process: its coverage names one test, so every test
     graph.query("MATCH (f {name: 'pad'}) SET f._order_dependent = true")
-    assert sel(pad).run_all == ["yarn.lock"]
+    # (named as code: a recording can't keep the coverage of the tests it doesn't select)
+    assert sel(pad).run_all == ["yarn.lock (its code runs once per process)"]
     graph.query("MATCH (f {name: 'pad'}) REMOVE f._order_dependent")
     assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
     assert sel(YARN, old=None).run_all == ["yarn.lock"]
@@ -3103,6 +3104,145 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
         assert (sel.tests, sel.run_all) == ({}, []), path
 
 
+def test_a_ci_services_config_beside_code_the_tests_run_selects_the_tests_naming_it(graph, tmp_path):
+    """A workflow, Dependabot's or Codecov's config: the CI service reads it, not a test run. Code
+    the tests run beside it (.github/scripts) doesn't make its folder every test's: it selects the
+    tests naming it (one may read it as data) and the tests running code naming it -- not every
+    test. A script there the tests run is selected by its coverage, as any code."""
+    root, repo = _repo(tmp_path)
+    (root / ".github" / "scripts").mkdir(parents=True)
+    (root / ".github" / "workflows").mkdir()
+    (root / ".github" / "scripts" / "gate.py").write_text("def gate():\n    return open('labels.yml').read()\n")
+    (root / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    (root / ".github" / "dependabot.yml").write_text("version: 2\n")
+    (root / ".github" / "labels.yml").write_text("- bug\n")
+    (root / ".github" / "labeler.yml").write_text("x: y\n")
+    (root / "codecov.yml").write_text("comment: false\n")
+    (root / "pkg" / "tests" / "test_ci.py").write_text(
+        "def test_gate():\n    assert True\n\n\ndef test_release():\n    assert open('release.yml')\n\n\n"
+        "def test_show():\n    from pkg.show import show\n    assert show()\n")
+    (root / "pkg" / "badge.py").write_text("TEXT = open('labeler.yml').read()\n")  # read as it loads
+    (root / "pkg" / "banner.py").write_text("TEXT = open('banner.yml').read()\n")  # ...at import, before any test
+    (root / "pkg" / "show.py").write_text("from pkg.banner import TEXT\n\n\ndef show():\n    return TEXT\n")
+    (root / ".github" / "banner.yml").write_text("hi\n")
+    (root / ".github" / "environment.yml").write_text("dependencies: []\n")
+    (root / "web").mkdir()
+    (root / "web" / "badge.test.js").write_text("test('badge', () => require('fs').readFileSync('codecov.yml'));\n")
+    repo.git.add(A=True)
+    repo.index.commit("ci", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    gate, release = "pkg/tests/test_ci.py::test_gate", "pkg/tests/test_ci.py::test_release"
+    test_impact.ingest_coverage(graph, {**COVERAGE, gate: {".github/scripts/gate.py": {2}, "pkg/tests/test_ci.py": {2}},
+                                        release: {"pkg/tests/test_ci.py": {6}, "pkg/badge.py": {1}},
+                                        "web/badge.test.js": {"web/badge.test.js": {1}},
+                                        "pkg/tests/test_ci.py::test_show": {"pkg/show.py": {5}}},
+                                everywhere={"pkg/banner.py": {1}})
+    def sel(path):
+        return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root=str(root))
+    for path in (".github/workflows/ci.yml", ".github/dependabot.yml"):
+        assert (sel(path).tests, sel(path).run_all) == ({}, []), path
+    assert (list(sel("codecov.yml").tests), sel("codecov.yml").run_all) == (["web/badge.test.js"], [])  # any language
+    assert list(sel(".github/labeler.yml").tests) == [release]  # module-level code naming it ran under it
+    assert list(sel(".github/banner.yml").tests) == ["pkg/tests/test_ci.py::test_show"]  # read at import: its users
+    assert sel(".github/environment.yml").run_all == [".github/environment.yml"]  # a dependency spec: every test
+    assert (list(sel(".github/labels.yml").tests), sel(".github/labels.yml").run_all) == ([gate], [])  # run code naming it
+    (root / ".github" / "workflows" / "release.yml").write_text("on: push\n")
+    assert sorted(sel(".github/workflows/release.yml").tests) == [gate, release, "pkg/tests/test_ci.py::test_show"]
+    # (the tests of a file naming it)
+    assert list(sel(".github/scripts/gate.py").tests) == [gate]           # loaded: its coverage
+
+
+def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_using_it(graph, tmp_path):
+    """A module of dataclasses runs at import, before any test, and has no function a test runs:
+    coverage can't say who reads it. The code using it does -- a file importing it (`from pkg import
+    model as m` too, or through a file re-exporting it) or naming a class of it -- so the tests
+    running that code, and the tests importing it, are selected, not every test. With no such
+    file, every test still runs."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "model.py").write_text(
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Shape:\n    sides: int = 4\n")
+    (root / "pkg" / "geo.py").write_text("from pkg import model as m\n\n\ndef corners():\n    return m.Shape().sides\n")
+    (root / "pkg" / "adapter.py").write_text("from pkg.model import Shape  # noqa: F401\n")  # re-exports it
+    (root / "pkg" / "facade.py").write_text("from pkg import adapter\n\n\ndef sides():\n    return adapter.Shape().sides\n")
+    (root / "pkg" / "tests" / "test_facade.py").write_text("from pkg.facade import sides\n\n\ndef test_sides():\n"
+                                                         "    assert sides() == 4\n")
+    (root / "pkg" / "plain.py").write_text("def one():\n    return 1\n")
+    (root / "pkg" / "settings").mkdir()
+    (root / "pkg" / "settings" / "__init__.py").write_text("LIMIT = 3\n")
+    (root / "pkg" / "conf.py").write_text("from pkg import settings\n\n\ndef limit():\n    return settings.LIMIT\n")
+    (root / "pkg" / "tests" / "test_conf.py").write_text("from pkg.conf import limit\n\n\ndef test_limit():\n"
+                                                       "    assert limit() == 3\n")
+    (root / "pkg" / "tests" / "test_geo.py").write_text("from pkg.geo import corners\n\n\ndef test_corners():\n"
+                                                      "    assert corners() == 4\n")
+    (root / "pkg" / "tests" / "test_plain.py").write_text("from pkg.plain import one\n\n\ndef test_one():\n"
+                                                        "    assert one() == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("model", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    corners, one = "pkg/tests/test_geo.py::test_corners", "pkg/tests/test_plain.py::test_one"
+    sides, conf = "pkg/tests/test_facade.py::test_sides", "pkg/tests/test_conf.py::test_limit"
+    test_impact.ingest_coverage(graph, {**COVERAGE, corners: {"pkg/geo.py": {5}, "pkg/tests/test_geo.py": {5}},
+                                        one: {"pkg/plain.py": {2}, "pkg/tests/test_plain.py": {5}},
+                                        sides: {"pkg/facade.py": {5}, "pkg/tests/test_facade.py": {5}},
+                                        conf: {"pkg/conf.py": {5}, "pkg/tests/test_conf.py": {5}}},
+                                everywhere={"pkg/model.py": {1, 4, 5, 6}, "pkg/settings/__init__.py": {1}}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([sides, corners], [])
+    # the user's code is setup shared by a file's tests (its coverage names the first): all of them;
+    # or run once per process: any test
+    fid = next(s.id for s in test_impact.callable_spans(graph)["pkg/facade.py"])
+    graph.query("MATCH (n {id: $id}) SET n._order_scope = ['pkg/tests/test_plain.py']", {"id": fid})
+    sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([sides, corners, one], [])
+    graph.query("MATCH (n {id: $id}) SET n._order_dependent = true", {"id": fid})
+    assert test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root)).run_all == ["pkg/model.py"]
+    graph.query("MATCH (n {id: $id}) SET n._import_time = true, n._order_check = true", {"id": fid})  # both runs saw it
+    assert test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root)).run_all == ["pkg/model.py"]
+    graph.query("MATCH (n {id: $id}) REMOVE n._order_scope, n._order_dependent, n._import_time, n._order_check",
+                {"id": fid})
+    # constants in a subpackage's __init__.py, imported as `from pkg import settings`
+    sel = test_impact.select_tests(graph, {"pkg/settings/__init__.py": [(1, 1)]}, source_root=str(root))
+    assert (list(sel.tests), sel.run_all) == ([conf], [])
+    for f in ("geo.py", "adapter.py", "facade.py"):  # nothing uses it now
+        (root / "pkg" / f).write_text("def corners():\n    return 4\n")
+    repo.git.add(A=True)
+    repo.index.commit("unused", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
+    assert sel.run_all == ["pkg/model.py"]
+
+
+def test_a_module_of_dataclasses_re_exported_by_its_package_selects_the_tests_of_the_package_users(graph, tmp_path):
+    """A package's __init__.py re-exporting a dataclass module (`from . import parts as exposed`), and
+    a `from parts import *`, leave no edge to it: the users read it through them, and their tests
+    are selected with those importing the module directly -- the latter don't stand for every user."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "kit").mkdir()
+    (root / "pkg" / "kit" / "__init__.py").write_text("from . import parts as exposed  # noqa: F401\n")
+    (root / "pkg" / "kit" / "parts.py").write_text(
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Part:\n    n: int = 1\n")
+    (root / "pkg" / "kitapp.py").write_text("import pkg.kit as kit\n\n\ndef count():\n    return kit.exposed.Part().n\n")
+    (root / "pkg" / "tests" / "test_kitapp.py").write_text("from pkg.kitapp import count\n\n\ndef test_count():\n"
+                                                         "    assert count() == 1\n")
+    (root / "pkg" / "tests" / "test_parts.py").write_text("from pkg.kit.parts import Part\n\n\ndef test_part():\n"
+                                                        "    assert Part().n == 1\n")
+    (root / "pkg" / "star.py").write_text("from pkg.kit.parts import\t*  # noqa: F403\n\n\ndef made():\n"
+                                          "    return Part()  # noqa: F405\n")  # no IMPORTS edge for `*`
+    (root / "pkg" / "tests" / "test_star.py").write_text("from pkg.star import made\n\n\ndef test_made():\n"
+                                                       "    assert made()\n")
+    repo.git.add(A=True)
+    repo.index.commit("kit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    count, part = "pkg/tests/test_kitapp.py::test_count", "pkg/tests/test_parts.py::test_part"
+    made = "pkg/tests/test_star.py::test_made"
+    test_impact.ingest_coverage(graph, {**COVERAGE, count: {"pkg/kitapp.py": {5}, "pkg/tests/test_kitapp.py": {5}},
+                                        made: {"pkg/star.py": {5}, "pkg/tests/test_star.py": {5}},
+                                        part: {"pkg/tests/test_parts.py": {5}}},
+                                everywhere={"pkg/kit/parts.py": {1, 4, 5, 6}, "pkg/kit/__init__.py": {1}}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/kit/parts.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([count, part, made], [])
+
+
 @pytest.mark.parametrize("path", [
     "build_tools/github/pylatest_conda_forge_mkl_linux-64_conda.lock", "build_tools/github/debian_32bit_lock.txt",
     "ci/requirements.txt", "ci/requirements-dev.in", "ci/test_requirements.txt", "ci/constraints.txt",
@@ -3528,7 +3668,7 @@ def test_a_folders_build_file_runs_everything_when_its_code_runs_once_per_proces
     test_impact.ingest_coverage(graph, COVERAGE)
     graph.query("MATCH (n {name: 'area'}) SET n._order_dependent = true, n._import_time = true")
     sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
-    assert sel.run_all == ["pkg/Makefile"], (sel.run_all, sel.tests)
+    assert sel.run_all == ["pkg/Makefile (its code runs once per process)"], (sel.run_all, sel.tests)
 
 
 AREA, PERIM = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
@@ -4540,3 +4680,80 @@ def test_a_junit_test_inherited_by_two_classes_fails_by_class(graph, tmp_path):
     assert test_impact.select_tests(graph, {}, str(root)).tests == {lib: ["failed last run"]}
     test_impact.ingest_coverage(graph, ids, failed=[other], measured=list(ids))
     assert test_impact.select_tests(graph, {}, str(root)).tests == {other: ["failed last run"]}
+
+
+_C_SRC = ("#include <a.h>\n\nint f() {\n  return 1;\n}\n\nint g() {\n  return twice(1);\n}\n\n"
+          "int h() {\n  return Pick<int>::value;\n}\n")
+
+
+@pytest.mark.parametrize("header", [
+    pytest.param('#include "macros.h"', id="a macro rewriting g's code (#define twice(x) 0)"),
+    pytest.param('#include "overloads.h"', id="an overload of twice that wins resolution"),
+    pytest.param('#include "pick_int.h"', id="a specialization Pick<int> changing h"),
+])
+def test_a_cpp_include_beside_a_function_change_still_selects_every_test_of_the_file(graph, tmp_path, header):
+    """An added header can define a macro that rewrites an unchanged function, add an overload that
+    wins its calls, or specialize a template it uses: what the file's other functions do changes
+    with no line of theirs changed. So an include beside a change to one function still selects the
+    tests of every function of the file, as any change outside a function does."""
+    import difflib
+    root = tmp_path / "c"
+    root.mkdir()
+    (root / "x.cc").write_text(_C_SRC)
+    for t, line in (("f", 4), ("g", 8), ("h", 12)):
+        (root / f"{t}_test.cc").write_text(f"int {t}();\nint main() {{ return {t}() - 1; }}\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {f"{t}_test.cc": {"x.cc": {line}, f"{t}_test.cc": {2}}
+                                        for t, line in (("f", 4), ("g", 8), ("h", 12))})
+    new = _C_SRC.replace("<a.h>\n", f"<a.h>\n{header}\n").replace("return 1;\n}\n\nint g", "return 2;\n}\n\nint g")
+    (root / "x.cc").write_text(new)
+    _ingest(graph, root)
+    diff = "\n".join(difflib.unified_diff(_C_SRC.splitlines(), new.splitlines(), "a/x.cc", "b/x.cc", n=0, lineterm=""))
+    changed = test_impact.code_changes(diff, lambda p: _C_SRC, lambda p: new)
+    sel = test_impact.select_tests(graph, changed, source_root=str(root))
+    assert sorted(sel.tests) == ["f_test.cc", "g_test.cc", "h_test.cc"]
+
+
+@pytest.mark.parametrize("path, old, new, names", [
+    ("a.py", "from m import a, b\n", "from m import a, b, c\n", {"c"}),
+    ("a.py", "import m.x as y\n", "from m import x as y\n", {"y"}),
+    ("a.py", "from m import a\n", "from m import *\n", None),
+    ("a.ts", "import { a, b as c } from './m';\n", "import { a } from './m';\n", {"a", "c"}),
+    ("a.ts", "import d from 'm';\n", "import * as d from 'm';\n", {"d"}),
+    ("a.js", "import x from 'm';\n", "import 'm';\n", None),
+    ("a.py", "from m import a\n", "from __future__ import annotations\nfrom m import a\n", None),
+    ("a.py", "from m import x\nfrom n import x\n", "from n import x\nfrom m import x\n", {"x"}),
+    ("a.ts", "import { a as\tb } from './m';\n", "import { a as\tb } from './n';\n", {"b"}),
+    ("a.go", 'import (\n\tf "fmt"\n)\n', 'import (\n\tf "github.com/x/fmt/v2"\n)\n', {"f"}),
+    ("a.go", 'import "example/first"\n', 'import "example/second"\n', None),
+    ("a.go", 'import "os"\n', 'import . "os"\n', None),
+    ("A.java", "import a.b.C;\n", "import a.d.C;\n", {"C"}),
+    ("A.java", "import a.b.C;\n", "import a.b.*;\n", None),
+    ("A.cs", "using A = X.Y;\n", "using A = X.Z;\n", {"A"}),
+    ("A.cs", "using X.Y;\n", "using X.Z;\n", None),
+    ("a.rs", "use a::{b, c::d as e};\n", "use a::{b, c::d};\n", {"b", "d", "e"}),
+    ("a.rs", "use a::b;\n", "use a::*;\n", None),
+    ("a.rs", "use old::foo as\tbar;\n", "use new::foo as\tbar;\n", {"bar"}),
+    ("a.rs", "use a::r#type;\n", "use b::r#type;\n", {"r#type"}),
+    ("a.rs", "use a::Ext as _;\n", "use b::Ext as _;\n", None),
+    ("a.rs", "use a::Trait;\n", "use b::Trait;\n", None),
+    ("a.c", "#include \"a.h\"\n", "#include \"b.h\"\n", set()),
+])
+def test_what_a_changed_import_binds(path, old, new, names):
+    """The names a changed import statement binds, on either side, bound differently on the other:
+    a star import, a namespace `using`, an import for what it runs, are None (anything)."""
+    changed = set(range(1, new.count("\n") + 1))
+    assert test_impact.changed_import_names(path, new, old, changed, set(range(1, old.count("\n") + 1))) == names
+
+
+@pytest.mark.parametrize("text, reads", [
+    ("def f(x=make()):\n    pass\n", True),
+    ("def f(x: Kind) -> Kind:\n    pass\n", True),
+    ("@make\ndef f():\n    pass\n", True),
+    ("class A(Base, meta=make):\n    pass\n", True),
+    ("def f(x):\n    return make(x)\n", False),  # (its body runs when called: a reader of its own)
+])
+def test_what_a_python_definition_runs_as_the_module_loads(text, reads):
+    """A changed import's name read by a definition's header -- a default, an annotation, a decorator,
+    a base -- is read as the module loads: the import is load-time code."""
+    assert test_impact._header_reads("a.py", text, {"make", "Kind", "Base"}) is reads
