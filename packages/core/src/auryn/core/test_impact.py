@@ -106,9 +106,34 @@ _DEPENDENCY_NAME = re.compile(
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
-# A CI service's own config, at the repository's root: read by the service that runs the jobs (a
-# workflow, a composite action, Dependabot's or Codecov's config), never by a test run -- unless a
-# test reads it as data, by its name.
+# A CI pipeline's definition: the jobs that run the tests (a workflow, a local action, a GitLab,
+# CircleCI, Azure or Jenkins pipeline). It can change the environment every test runs in (the
+# Python version, environment variables, install steps): a change to it runs every test.
+_CI_PIPELINE = re.compile(
+    r"^\.github/(workflows|actions)/"
+    r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/|^\.circleci/|^\.buildkite/|^\.tekton/|^\.woodpecker(/|\.ya?ml$)"
+    r"|^\.travis\.ya?ml$|^\.?appveyor\.ya?ml$|^azure-pipelines[^/]*\.ya?ml$|^\.azure-pipelines/"
+    r"|^bitbucket-pipelines\.ya?ml$|^\.drone\.ya?ml$|^\.cirrus\.ya?ml$|(^|/)Jenkinsfile[^/]*$",
+    re.IGNORECASE)
+
+
+def diff_paths(diff: str) -> set[str]:
+    """Every path a `git diff` names in a `diff --git` header, on either side: a file whose mode
+    alone changed, or renamed unchanged, too."""
+    out: set[str] = set()
+    for m in re.finditer(r"^diff --git a/(.*) b/(.*)$", diff or "", re.MULTILINE):
+        out.update(m.groups())
+    return out
+
+
+def is_ci_workflow(path: str) -> bool:
+    """A CI pipeline's definition (`.github/workflows/ci.yml`, a local action, `.gitlab-ci.yml`,
+    `Jenkinsfile`...): a change to it runs every test."""
+    return bool(_CI_PIPELINE.search(path))
+
+
+# A CI service's other config, at the repository's root: read by the service (Dependabot's,
+# Codecov's, a labeler's), never by a test run -- unless a test reads it as data, by its name.
 _CI_CONFIG = re.compile(
     r"^\.github/(workflows|actions)/.+\.ya?ml$|^\.github/[^/]+\.ya?ml$"  # dependabot.yml, labeler.yml
     r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/.+\.ya?ml$|^\.circleci/.+\.ya?ml$|^\.buildkite/.+\.ya?ml$"
@@ -5682,6 +5707,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
+        if _CI_PIPELINE.search(path) and not _is_submodule(source_root, path):
+            # a CI pipeline's definition: it may change what every test runs in, whatever it holds.
+            # (The tests naming it too: one may read it as data, and a recording that keeps the
+            # others' coverage -- a CI file is no code, see run_all_code -- re-records them.)
+            sel.run_all.append(path)
+            select_naming(path, f"names {path}", f"run code naming {path}", any_language=True)
+            continue
         if _CYTHON_SOURCE.search(path) and path not in spans:
             # a compiled module's source changed inside its functions: as if the Python code running
             # it had changed (its order and setup rules apply as to any change); else as before

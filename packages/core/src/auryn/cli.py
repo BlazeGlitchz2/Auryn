@@ -2421,6 +2421,15 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                    declared_tests=declared, test_patterns=test_files, cases=by_case,
                                    repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged),
                                    gone_in=gone_in)
+    # a CI pipeline's definition whose change has no hunk the selection reads (its mode, a rename,
+    # comments only): every test still runs (test_impact._CI_PIPELINE). Commit to commit, git's own
+    # NUL-separated listing (a quoted name, `diff.noprefix`); else the diff's headers.
+    ci_paths = (_changed_files(root, old_rev, new_rev) if old_rev and new_rev and not missing
+                else test_impact.diff_paths(diff))
+    gitlinks = _submodules(root, new_rev) if any(test_impact.is_ci_workflow(p) for p in ci_paths) else frozenset()
+    for p in sorted(ci_paths):
+        if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
+            sel.run_all.append(p)
     lag_kept = lag_dropped = None
     if lag_from and not missing and not sel.run_all:
         lag_kept, lag_dropped, lag_all, lag_cases = _lagging_tests(
@@ -2462,7 +2471,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         test_impact.drop_removed_tests(sel, read(new_rev) if new_rev is not None else str(root))
     sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
+    # a CI pipeline's definition (not a submodule there: a dependency's new commit, its own cause)
+    ci_workflow = [e for e in sel.run_all if test_impact.is_ci_workflow(e)
+                   and e not in (_submodules(root, new_rev) if new_rev is not None else frozenset())]
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
+    if run_all_reason and ci_workflow and not missing:
+        run_all_reason += " (a CI workflow: it can change the environment the tests run in)"
     if missing:
         sel.run_all.append(missing_entry)
     for rid, fns in sorted(sel.removed_tests.items()):
@@ -2506,6 +2520,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
+               # the entries of run_all that are a CI pipeline's definition (`ci_workflow`): every
+               # test runs, as the environment they run in may have changed
+               "ci_workflow": ci_workflow,
                "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
                "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
                                              + [e for e in sel.run_all if e not in full_run]),
@@ -2579,6 +2596,7 @@ def _environment_only(path: str, submodules: frozenset[str] = frozenset()) -> bo
     if name in _MANIFESTS or path in submodules:
         return False
     return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
+            or test_impact.is_ci_workflow(path)
             or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
                                                                             "pnpm-lock.yaml"))
 
