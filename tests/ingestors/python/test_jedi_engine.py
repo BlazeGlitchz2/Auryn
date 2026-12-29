@@ -1115,6 +1115,41 @@ def test_a_parso_without_the_private_cache_loader_leaves_the_ingestor_importable
     assert done.returncode == 0, done.stderr
 
 
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+@pytest.mark.parametrize("path, imports, owner", [
+    ("pkg/time.py", "from pkg.time import Clock", "module/pkg.time"),
+    ("pkg/time/__init__.py", "from .time import Clock", "package/pkg.time"),
+    ("pkg/time/clock.py", "from pkg.time.clock import Clock", "module/pkg.time.clock"),  # no __init__.py
+])
+def test_a_submodule_named_like_a_builtin_module_is_the_packages_own(
+        tmp_path, monkeypatch, path, imports, owner, oracle_kind):
+    """Regression: `pkg/time.py` shares its name with a module built into Python, so Jedi never looked at
+    the file, and a method inherited from a class of it drew no CALLS edge (heat's `engine/resource.py`,
+    where the Python has `resource` built in). A plain `import time` is still Python's, even where
+    Auryn's own path leads to that file."""
+    monkeypatch.syspath_prepend(tmp_path / "pkg")
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        path: "def sleep(n):\n    pass\n\n\nclass Clock:\n    def now(self):\n        return 0\n",
+        "pkg/watch.py": f"import time\n\n{imports}\n\n\nclass Watch(Clock):\n    def read(self):\n"
+                        "        time.sleep(1)\n        return self.now()\n",
+    }, "python://demo/module/pkg.watch.class.watch.method.read(self)", oracle_kind)
+    assert targets == {f"python://demo/{owner}.class.clock.method.now(self)", "extern://python/time::sleep"}
+
+
+def test_a_jedi_without_the_private_lookup_names_keeps_its_own_lookup(monkeypatch):
+    """The lookup patch leans on private Jedi names and runs on import. A release without one of them
+    must cost only the patch, not the import of the Python ingestor."""
+    from jedi.inference.compiled import subprocess
+
+    from auryn.ingestors.python import jedi_engine
+
+    monkeypatch.delattr(subprocess._InferenceStateProcess, "get_module_info")
+    monkeypatch.delattr(subprocess.functions, "_from_loader")
+    jedi_engine._find_submodules_named_like_builtins()
+    assert not hasattr(subprocess._InferenceStateProcess, "get_module_info")
+
+
 # -- several candidates: no answer may depend on the order Jedi lists them in (#933) -----------
 
 _SEVERAL = {

@@ -19,6 +19,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
+from importlib.machinery import PathFinder
 from pathlib import Path
 from threading import TIMEOUT_MAX
 
@@ -63,6 +64,45 @@ def _tolerate_torn_parso_cache() -> None:
 
 
 _tolerate_torn_parso_cache()
+
+
+def _find_submodules_named_like_builtins() -> None:
+    """Make Jedi find a file or folder of a package that shares its name with a module built into
+    Python, as `heat/engine/resource.py` does.
+
+    Jedi looks a submodule up by its bare name and asks Python's finder for built-in modules first. Since
+    Python 3.11 that finder ignores the package: for `from heat.engine import resource` it reported the
+    built-in `resource`, Jedi never looked at the file, and what only Jedi can link through it was lost,
+    such as `self.x()` to a method inherited from one of its classes. `time` and `itertools` are built
+    into every Python; `resource`, `select`, `math`, `array` and more into the builds uv installs. A
+    built-in module is never part of a package, so for such a name the package's own folders are searched
+    too, and have the last word.
+    Installed on import and skipped when a Jedi release lacks these private names, like
+    _tolerate_torn_parso_cache. Jedi asks the finders in a helper process, out of reach of a patch made
+    here; what is wrapped is this process's side of the question."""
+    try:
+        subprocess = jedi.inference.compiled.subprocess
+        process, functions = subprocess._InferenceStateProcess, subprocess.functions
+        from_loader, namespace, _ = functions._from_loader, functions.ImplicitNSInfo, functions.get_builtin_module_names
+    except AttributeError as exc:
+        logger.debug("Jedi's module lookup has changed (%s); files named like built-in modules aren't found", exc)
+        return
+
+    def get_module_info(self, *args, **kwargs):
+        found = self.__getattr__("get_module_info")(*args, **kwargs)
+        name, folders = kwargs.get("string"), kwargs.get("path")  # no folders: not looked for in a package
+        builtin = found == (None, False) and folders and name in self.get_builtin_module_names()
+        spec = PathFinder.find_spec(name, folders) if builtin else None
+        if spec is None:
+            return found
+        if spec.loader is None:  # a folder without an __init__.py
+            return namespace(kwargs["full_name"], list(spec.submodule_search_locations)), True
+        return from_loader(spec.loader, name)
+
+    process.get_module_info = get_module_info
+
+
+_find_submodules_named_like_builtins()
 
 
 def _dotted_by_file(source_dir: str, modules: Sequence[RawModule]) -> dict[str, str]:
