@@ -66,6 +66,16 @@ def _tolerate_torn_parso_cache() -> None:
 _tolerate_torn_parso_cache()
 
 
+# parso keeps the files it parsed in memory. Once it holds this many, reading one more makes it drop every
+# file it takes for unused for ten minutes -- and a file it read only once counts as last used on the day
+# it was last changed. Jedi needs each file a Script has used to stay there: with the one being answered
+# dropped, or a base class's, it answered nothing more for that file, and which files that hit changed
+# from run to run. So parso drops nothing by itself here; _infer_worker empties its memory instead,
+# between two files.
+_PARSED_FILES_LIMIT = 600
+parso.cache._CACHED_SIZE_TRIGGER = float("inf")
+
+
 def _find_submodules_named_like_builtins() -> None:
     """Make Jedi find a file or folder of a package that shares its name with a module built into
     Python, as `heat/engine/resource.py` does.
@@ -397,6 +407,9 @@ def _infer_worker(payload):
 
     out = []
     for module_path, type_positions, call_positions in batch:
+        if sum(map(len, parso.cache.parser_cache.values())) >= _PARSED_FILES_LIMIT:
+            scripts.clear()  # they rely on the files in parso's memory too
+            parso.cache.parser_cache.clear()
         script = jedi.Script(path=str(Path(source_dir) / module_path), project=project)
         types, calls = _infer_one(script, type_positions, call_positions, project, script_for)
         out.append((module_path, types, calls))
