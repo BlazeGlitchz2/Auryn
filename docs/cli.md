@@ -697,9 +697,12 @@ line of); a file no report has at all (not built with coverage) still widens to 
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
-service's own config -- `.github/workflows/*.yml`, `.github/dependabot.yml`, `codecov.yml`,
-`.gitlab-ci.yml`, ... -- selects only the tests whose files, or the code they run, name it, even beside
-code the tests run, such as `.github/scripts`), and for a Python module whose changed code runs at import
+pipeline's definition -- `.github/workflows/**`, a local action (`.github/actions/**`), `.gitlab-ci.yml`,
+CircleCI, Azure Pipelines, Buildkite, Travis, AppVeyor, Bitbucket, a `Jenkinsfile`, ... -- runs every
+test, since it can change the environment they run in (the Python version, environment variables,
+install steps): `--json` lists it in `ci_workflow` and `run_all_reason` says so; a CI service's other
+config -- `.github/dependabot.yml`, `codecov.yml`, a labeler's -- selects only the tests whose files, or
+the code they run, name it, even beside code the tests run, such as `.github/scripts`), and for a Python module whose changed code runs at import
 and has no function a test runs (dataclasses, constants) the tests importing it and the tests running
 the code of the files that import it or use what it defines (every test when no file does), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
@@ -788,8 +791,11 @@ fixture, code every case runs or code outside any function (a module runs once, 
 `known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
 its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
 case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
-here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
-error or a failing test still fails. The ids never reach a command line, so thousands of them are
+here (their modules skipped at import, or outside the paths pytest was given), exit code 5 ("no
+tests collected") becomes 0; a collection error or a failing test still fails. A selection that
+doesn't fit the checkout never passes that way: when a selected Python test file doesn't exist
+here (a container built from a subfolder, no `.git` above it), pytest runs every test; when a selected file is
+collected but none of its tests matches, all of that file runs. The ids never reach a command line, so thousands of them are
 fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:
 the plugin narrows what they collect. `$AURYN_TESTS_FILE` points it at another list; a missing list
 is an error (exit 4). When every test must run (exit 3) the lists are empty. The

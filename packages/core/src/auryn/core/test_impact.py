@@ -106,9 +106,34 @@ _DEPENDENCY_NAME = re.compile(
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
-# A CI service's own config, at the repository's root: read by the service that runs the jobs (a
-# workflow, a composite action, Dependabot's or Codecov's config), never by a test run -- unless a
-# test reads it as data, by its name.
+# A CI pipeline's definition: the jobs that run the tests (a workflow, a local action, a GitLab,
+# CircleCI, Azure or Jenkins pipeline). It can change the environment every test runs in (the
+# Python version, environment variables, install steps): a change to it runs every test.
+_CI_PIPELINE = re.compile(
+    r"^\.github/(workflows|actions)/"
+    r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/|^\.circleci/|^\.buildkite/|^\.tekton/|^\.woodpecker(/|\.ya?ml$)"
+    r"|^\.travis\.ya?ml$|^\.?appveyor\.ya?ml$|^azure-pipelines[^/]*\.ya?ml$|^\.azure-pipelines/"
+    r"|^bitbucket-pipelines\.ya?ml$|^\.drone\.ya?ml$|^\.cirrus\.ya?ml$|(^|/)Jenkinsfile[^/]*$",
+    re.IGNORECASE)
+
+
+def diff_paths(diff: str) -> set[str]:
+    """Every path a `git diff` names in a `diff --git` header, on either side: a file whose mode
+    alone changed, or renamed unchanged, too."""
+    out: set[str] = set()
+    for m in re.finditer(r"^diff --git a/(.*) b/(.*)$", diff or "", re.MULTILINE):
+        out.update(m.groups())
+    return out
+
+
+def is_ci_workflow(path: str) -> bool:
+    """A CI pipeline's definition (`.github/workflows/ci.yml`, a local action, `.gitlab-ci.yml`,
+    `Jenkinsfile`...): a change to it runs every test."""
+    return bool(_CI_PIPELINE.search(path))
+
+
+# A CI service's other config, at the repository's root: read by the service (Dependabot's,
+# Codecov's, a labeler's), never by a test run -- unless a test reads it as data, by its name.
 _CI_CONFIG = re.compile(
     r"^\.github/(workflows|actions)/.+\.ya?ml$|^\.github/[^/]+\.ya?ml$"  # dependabot.yml, labeler.yml
     r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/.+\.ya?ml$|^\.circleci/.+\.ya?ml$|^\.buildkite/.+\.ya?ml$"
@@ -5280,6 +5305,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
 
     import_names_of: dict[str, set[str] | None] = {}
+    diff_parsed: list = []
 
     def import_names(path: str) -> set[str] | None:
         """What the file's changed import statements bind, on either side (changed_import_names)."""
@@ -5293,8 +5319,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             old_lines: set[int] = set()
             old_path = path
             if sides is not None:  # (by the diff's own hunks: a deletion's anchor is no changed line)
-                old_path = impact._old_paths(sides.diff).get(path, path)
-                hunks = impact._hunks(sides.diff).get(path, ())
+                if not diff_parsed:  # (once: the diff's every file)
+                    diff_parsed.extend([impact._old_paths(sides.diff), impact._hunks(sides.diff)])
+                old_path = diff_parsed[0].get(path, path)
+                hunks = diff_parsed[1].get(path, ())
                 if hunks:
                     old_lines = {k for h in hunks for k in range(h.start, h.start + h.count)}
                     new_lines = {k for h in hunks for k in range(h.new_start, h.new_start + h.new_count)}
@@ -5477,14 +5505,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         selected something."""
         if path in declared:
             return True  # a test that runs itself (add_test_files), not a change to its folder
-        candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         while scope:
-            found = [r for tids in _marked(graph, project) for r in tids
-                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
-            found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
-                                     listed, project)
-            found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
-                     if live(r) and _runnable(r, listed)]
+            found = folder_tests(scope)
             if not found and cold_folder(path, scope):
                 return True
             if found:
@@ -5505,6 +5527,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             scope = up
         sel.run_all.append(path)
         return True
+
+    tests_of_folder: dict[str, list[str]] = {}
+    folder_candidates: list[set[str]] = []
+
+    def folder_tests(scope: str) -> list[str]:
+        """The tests in a folder, as the runner will take them, of tests still there: once per
+        folder (a change adding thousands of files to one folder asks for it for each)."""
+        if scope not in tests_of_folder:
+            if not folder_candidates:
+                folder_candidates.append(set(spans) | set(modules)
+                                         | ({r.split("::", 1)[0] for r in listed.ids} if listed else set()))
+            found = [r for tids in _marked(graph, project) for r in tids
+                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
+            found += _tests_in_files(graph, spans, [p for p in folder_candidates[0] if p.startswith(scope + "/")],
+                                     listed, project)
+            tests_of_folder[scope] = [r for r in dict.fromkeys(found) if live(r) and _runnable(r, listed)]
+        return tests_of_folder[scope]
 
     tests_at: set[str] | None = None
 
@@ -5668,6 +5707,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
+        if _CI_PIPELINE.search(path) and not _is_submodule(source_root, path):
+            # a CI pipeline's definition: it may change what every test runs in, whatever it holds.
+            # (The tests naming it too: one may read it as data, and a recording that keeps the
+            # others' coverage -- a CI file is no code, see run_all_code -- re-records them.)
+            sel.run_all.append(path)
+            select_naming(path, f"names {path}", f"run code naming {path}", any_language=True)
+            continue
         if _CYTHON_SOURCE.search(path) and path not in spans:
             # a compiled module's source changed inside its functions: as if the Python code running
             # it had changed (its order and setup rules apply as to any change); else as before

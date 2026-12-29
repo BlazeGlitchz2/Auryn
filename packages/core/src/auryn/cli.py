@@ -2043,6 +2043,21 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
     if tests_from is not None:
         with click.open_file(tests_from) as fh:
             tests = {line.strip() for line in fh if line.strip()}
+        # --since moves the coverage on only from the commit it was recorded at: with none known (a
+        # recording on uncommitted changes, or an Auryn before 1.15.3's of an untracked build file or
+        # a doctest) it never would, and every pull request would count no lag. Every test then, so
+        # the coverage is HEAD's again.
+        if since and not save_dir and not dry_run:
+            from auryn.core import test_impact
+
+            _, graph, proj = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+            if test_impact.coverage_commit(graph, proj) is None:
+                of = f" of {', '.join(only)}" if only else ""  # some runners only: still no commit's after
+                click.echo(f"The coverage's commit is unknown: recording every test{of}, not only the "
+                           f"{len(tests)} the changes since {since[:12]} need"
+                           + (" (the other runners' coverage keeps it unknown)." if only else ", so it is HEAD's again."))
+                tests = since = None
+    if tests is not None:
         if not tests:
             click.echo("No tests to run: nothing to record.")
             if save_dir and not dry_run:  # a shard that lists nothing: the merge then unmarks no test
@@ -2172,8 +2187,10 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
         warning = test_collect.unrecorded_warning(str(root), never, acked)
         if warning:
             click.echo(click.style(f"warning: {warning}", fg="yellow"), err=True)
-    # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
-    whole = not rep.unresolved and not res.skipped
+    # the coverage is HEAD's only if every listed test ran, and the graph is at HEAD. A test it ran
+    # with no node in the graph (a doctest, a plugin's item) doesn't stop that: no coverage of its is
+    # stored, and it runs on every change (unknown_tests) until a recording finds its node.
+    whole = not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
     elif since and whole_runners:
@@ -2202,9 +2219,33 @@ def _commit(root, ref) -> str | None:
     return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"})
 
 
+# Untracked files a build or a test run leaves that are no code nor configuration a run reads: the
+# metadata `pip install -e .` writes (`*.egg-info`), byte code, caches, build output, logs. Any other
+# untracked file (a module, a test, a `pytest.ini`) may change what the recording ran.
+_ARTIFACT_DIRS = re.compile(r"(?:^|/)(?:[^/]+\.(?:egg-info|dist-info)|\.eggs|__pycache__|\.pytest_cache|\.mypy_cache|"
+                            r"\.ruff_cache|\.tox|\.nox|build|dist|node_modules|target|obj)/")
+_ARTIFACT_FILES = re.compile(r"(?:\.py[cod]|\.log|(?:^|/)\.coverage(?:\.[^/]*)?)$")
+
+
 def _clean(root) -> bool:
-    """No uncommitted change, untracked files included (a test or fixture a run would read)."""
-    return _git(root, "status", "--porcelain") == ""
+    """No uncommitted change to a tracked file, and no untracked file a run may read: only build and
+    run artifacts (`_ARTIFACT_DIRS`, `_ARTIFACT_FILES`) may be untracked, such as the `*.egg-info`
+    that `pip install -e .` writes. Files git ignores never count."""
+    import subprocess
+
+    p = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
+                       capture_output=True)
+    if p.returncode != 0:
+        return False
+    for entry in p.stdout.decode("utf-8", "surrogateescape").split("\0"):  # (a name git leaves raw)
+        if not entry:
+            continue
+        if not entry.startswith("??"):  # a tracked file changed (a rename's second entry follows one)
+            return False
+        path = entry[3:]
+        if not (_ARTIFACT_DIRS.search(path) or _ARTIFACT_FILES.search(path)):
+            return False
+    return True
 
 
 def _graph_at(graph, project, head: str | None) -> bool:
@@ -2281,6 +2322,7 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "only. The base's own changes since the coverage were tested where they landed; of the "
                    "tests they select, those whose changed code can reach this change's code run too "
                    "(over CALLS, or by name), and their lockfiles and workflows never ask for every test. "
+                   "With no commit known for the coverage, every test runs (the lag is unknown). "
                    "Default: the change counts from the coverage's commit, the base's changes with it.")
 @_project_option
 @_conn_options
@@ -2311,13 +2353,20 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         # change's base (a push still being recorded, a branch rebased onto newer commits), the
         # change since base misses what changed between the two: diff from the coverage's commit.
         covered_at = test_impact.coverage_commit(graph, project)
-        missing = None
+        missing = missing_entry = None
         lag_from = None  # --own-changes: the coverage's commit, when it isn't the base
         if own_changes and merge_base and not head:  # --merge-base diffs to HEAD
             head = "HEAD"
         if own_changes and not (base and head):
             raise click.UsageError("--own-changes needs --base and --head (or --merge-base)")
-        if covered_at and covered_at != _commit(root, base or "HEAD"):
+        if own_changes and not covered_at:
+            # no commit known for the coverage (a recording on uncommitted changes): the base may have
+            # moved on since it, by any number of tests that can reach this change. Not "no lag".
+            missing = ("the coverage's commit is unknown, so how far the base moved on since the recording "
+                       "is too (--own-changes)")
+            missing_entry = "(the coverage's commit unknown)"
+            click.echo(f"# {missing}: every test runs", err=True)
+        elif covered_at and covered_at != _commit(root, base or "HEAD"):
             if own_changes and _commit(root, covered_at):
                 click.echo(f"# the coverage is of {covered_at[:12]}: the change is {base[:12]}..{head}, and of the "
                            f"tests {base[:12]}'s changes since select, those that can reach it", err=True)
@@ -2329,6 +2378,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             else:
                 missing = (f"the coverage is of commit {covered_at[:12]}, which this clone doesn't have "
                            f"(fetch it to select tests)")
+                missing_entry = f"(coverage commit {covered_at[:12]} not in this clone)"
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
@@ -2460,6 +2510,15 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                    declared_tests=declared, test_patterns=test_files, cases=by_case,
                                    repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged),
                                    gone_in=gone_in)
+    # a CI pipeline's definition whose change has no hunk the selection reads (its mode, a rename,
+    # comments only): every test still runs (test_impact._CI_PIPELINE). Commit to commit, git's own
+    # NUL-separated listing (a quoted name, `diff.noprefix`); else the diff's headers.
+    ci_paths = (_changed_files(root, old_rev, new_rev) if old_rev and new_rev and not missing
+                else test_impact.diff_paths(diff))
+    gitlinks = _submodules(root, new_rev) if any(test_impact.is_ci_workflow(p) for p in ci_paths) else frozenset()
+    for p in sorted(ci_paths):
+        if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
+            sel.run_all.append(p)
     lag_kept = lag_dropped = None
     if lag_from and not missing and not sel.run_all:
         lag_kept, lag_dropped, lag_all, lag_cases = _lagging_tests(
@@ -2501,9 +2560,14 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         test_impact.drop_removed_tests(sel, read(new_rev) if new_rev is not None else str(root))
     sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
+    # a CI pipeline's definition (not a submodule there: a dependency's new commit, its own cause)
+    ci_workflow = [e for e in sel.run_all if test_impact.is_ci_workflow(e)
+                   and e not in (_submodules(root, new_rev) if new_rev is not None else frozenset())]
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
+    if run_all_reason and ci_workflow and not missing:
+        run_all_reason += " (a CI workflow: it can change the environment the tests run in)"
     if missing:
-        sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
+        sel.run_all.append(missing_entry)
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
     never = sorted(r for r, why in sel.tests.items() if test_impact.NEVER_LISTED in why)
@@ -2545,10 +2609,15 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
+               # the entries of run_all that are a CI pipeline's definition (`ci_workflow`): every
+               # test runs, as the environment they run in may have changed
+               "ci_workflow": ci_workflow,
                "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
                "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
                                              + [e for e in sel.run_all if e not in full_run]),
                "diffed_from": _commit(root, old_rev) if old_rev else None,
+               # the commit the coverage was recorded at; null: unknown
+               "coverage_commit": covered_at,
                # --own-changes, the coverage of another commit: it, and the tests its changes since
                # selected that were kept (they can reach this change) and left out
                "coverage_commit_lag": ({"from": lag_from, "kept": len(lag_kept), "left_out": lag_dropped}
@@ -2616,6 +2685,7 @@ def _environment_only(path: str, submodules: frozenset[str] = frozenset()) -> bo
     if name in _MANIFESTS or path in submodules:
         return False
     return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
+            or test_impact.is_ci_workflow(path)
             or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
                                                                             "pnpm-lock.yaml"))
 
@@ -2722,7 +2792,7 @@ def _lagging_tests(root, graph, project, sel, diff, lag_from, old_rev, new_rev, 
         graph, lag_sel, sel, test_impact.callable_spans(graph, project), own_files, lag_files, read_base,
         read(new_rev) if synced_to_head else None, project,
         test_impact_lag.removed_names(diff) | test_impact_lag.enclosing_names(diff, read(new_rev), read(old_rev)),
-        lag_diff, diff, read(new_rev), lag_code,
+        lag_diff, diff, lag_code,
         read(new_rev) if synced_to_head else read(lag_from) if synced_to(lag_from) else None)
     bases = {test_impact._PARAMS.sub("", r) for r in kept}  # (cases are kept by their test's bare id)
     cases = {rid: c for rid, c in lag_sel.measured_cases.items() if rid in kept or rid in bases}
