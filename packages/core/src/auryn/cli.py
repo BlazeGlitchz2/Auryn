@@ -918,9 +918,13 @@ def _can_ask() -> bool:
     """Whether a question can be put to the user: the input is a terminal. A script, CI or an
     agent's shell has none, and a prompt there would end the command (the end of the input reads
     as an abort)."""
+    return _is_terminal(sys.stdin)
+
+
+def _is_terminal(stream) -> bool:
     try:
-        return sys.stdin.isatty()
-    except (AttributeError, ValueError):  # no input at all, or a closed one
+        return stream.isatty()
+    except (AttributeError, ValueError):  # there is none (`>&-`), or a closed one
         return False
 
 
@@ -928,7 +932,7 @@ def _can_ask_in_view() -> bool:
     """_can_ask, for a question that the user doesn't expect: the output is a terminal too, since one
     that goes to a file or a pipe leaves the command waiting for an answer nobody knows of, and the
     command runs in the foreground, since a background job that reads is stopped."""
-    if not _can_ask() or not sys.stdout.isatty():
+    if not _can_ask() or not _is_terminal(sys.stdout):
         return False
     if not hasattr(os, "tcgetpgrp"):  # Windows: it has no background jobs of this kind
         return True
@@ -3198,7 +3202,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
     trigger, filters, disabled hooks): `auryn sync PATH` then rebuilds it into the same graph and
     project (e.g. after a schema upgrade). Your files are never touched."""
     from auryn.core import lifecycle
-    from auryn.core.app_config import get_repo, registered_project_name, unregister_repo
+    from auryn.core.app_config import get_repo, load_config, registered_project_name, unregister_repo
     from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
 
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
@@ -3222,6 +3226,13 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
     try:
         plan = lifecycle.plan_forget(client, graph_name, project)
     except lifecycle.ForgetError as e:
+        # An ingest that failed before it made a graph leaves only the no to a missing tool (see _ask_deep_tools).
+        if (not graph_opt and reg is None and not dry_run and not keep_registration
+                and graph_name not in client.list_graphs()
+                and any(folder == str(root) for folder, _ in load_config().declined_tools)):
+            unregister_repo(str(root))
+            _say(f"{root} has no graph to delete. Auryn will ask about its missing tools again.")
+            return
         raise click.ClickException(str(e)) from e
 
     target = (f"graph {plan.graph_name!r}" if plan.mode == "drop_graph"

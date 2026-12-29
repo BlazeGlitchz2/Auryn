@@ -149,8 +149,8 @@ The deep pass of Go, Rust and TypeScript/JavaScript needs a tool Auryn doesn't s
 (`go install …`, `rustup component add rust-analyzer`, `npm install -g …`):
 - Yes installs the tool, and the graph gets its exact links. If the install fails, the graph is built without it.
 - No is remembered for that repo. The command is still shown after the ingest. To be asked again, delete
-  the repo's entry under `[declined_tools]` in `~/.auryn/config.toml`. `auryn forget` deletes it together
-  with the repo's graph.
+  the repo's entry under `[declined_tools]` in `~/.auryn/config.toml`. `auryn forget` on the
+  repo deletes it too, also when no graph was built.
 - Nothing is asked or installed without a terminal (CI, a script), with the output in a file or a pipe
   (`> ingest.log`, `| tee`), or in the background (`&`). The command is only shown.
 - When an agent builds the graph, it asks you in the chat. Only a no given in a terminal is remembered, so

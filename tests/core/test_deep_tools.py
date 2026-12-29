@@ -5,6 +5,7 @@ Nothing is installed here: PATH holds only the stand-in programs a test puts the
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ import auryn.cli as cli_module
 from auryn.cli import cli
 from auryn.core import deep_tools, lifecycle, scip_runner
 from auryn.core.app_config import (
-    AgentRegistration, RepoRegistration, decline_tool, load_config, register_repo, unregister_repo,
+    AgentRegistration, RepoRegistration, decline_tool, get_repo, load_config, register_repo, unregister_repo,
 )
 from auryn.core.parser_version import tool_stamp
 from auryn.core.source_filter import SourceFilter
@@ -416,10 +417,10 @@ c.cli(["ingest", "dir", repo, "--trigger", "manual"])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs a pty")
-@pytest.mark.parametrize("job", ["foreground", "to a file", "background"])
+@pytest.mark.parametrize("job", ["foreground", "to a file", "closed", "background"])
 def test_only_a_question_that_is_seen_is_asked(tmp_path, machine, monkeypatch, job):
     """With the output in a file the command waited for an answer to a question nobody saw, and a
-    background job was stopped by it."""
+    background job was stopped by it. With the output closed (`>&-`) there is no sys.stdout at all."""
     import pty
 
     repo = _repo(tmp_path / "shop", {"main.go": 1})
@@ -430,8 +431,10 @@ def test_only_a_question_that_is_seen_is_asked(tmp_path, machine, monkeypatch, j
     try:
         with open(tmp_path / "ingest.log", "wb") as log:
             out = log if job == "to a file" else terminal
-            process = subprocess.Popen([sys.executable, "-c", _IN_A_TERMINAL, job, str(repo)], stdin=terminal,
-                                       stdout=out, stderr=out, start_new_session=True)
+            command = [sys.executable, "-c", _IN_A_TERMINAL, job, str(repo)]
+            if job == "closed":
+                command = ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *command]
+            process = subprocess.Popen(command, stdin=terminal, stdout=out, stderr=out, start_new_session=True)
         os.close(terminal)
         try:
             if job == "foreground":
@@ -447,8 +450,19 @@ def test_only_a_question_that_is_seen_is_asked(tmp_path, machine, monkeypatch, j
     output = (shown + (tmp_path / "ingest.log").read_bytes()).decode()
     assert process.returncode == 0, output
     assert ("Install it now?" in output) is (job == "foreground")
-    assert f"install scip-go:  {GO}" in output
+    assert (f"install scip-go:  {GO}" in output) is (job != "closed")
     assert load_config().declined_tools == (((str(repo), "scip-go"),) if job == "foreground" else ())
+
+
+def test_an_output_that_is_gone_is_not_a_terminal(monkeypatch):
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: True)
+    closed = io.StringIO()
+    closed.close()
+    for output in (None, closed):
+        with monkeypatch.context() as m:
+            m.setattr(sys, "stdout", output)
+            asked = cli_module._can_ask_in_view()
+        assert asked is False
 
 
 def _rest(user: int, process) -> bytes:
@@ -508,6 +522,37 @@ def test_a_no_goes_with_a_repo_that_was_never_registered(tmp_path):
     decline_tool("/bank", "scip-go")
     assert unregister_repo("/shop") is None
     assert load_config().declined_tools == (("/bank", "scip-go"),)
+
+
+def test_forget_clears_a_no_when_no_graph_was_built(tmp_path, machine, ingest_dir, monkeypatch):
+    """A no, then an ingest that fails before it makes a graph: `forget` said "no such graph", and the
+    no stayed."""
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    _go(machine, tmp_path / "home")
+    monkeypatch.setattr(cli_module, "connect_client", lambda config: SimpleNamespace(list_graphs=lambda: ["other"]))
+    said_no = ((str(repo), "scip-go"),)
+
+    def forget(*args):
+        return CliRunner().invoke(cli, ["forget", "--yes", *args])
+
+    with monkeypatch.context() as m:
+        m.setattr("auryn.core.ingest.ingest_directory", lambda *a, **k: 1 / 0)
+        assert "Install it now?" in ingest_dir(repo, answer="n\n", failed=("go",))
+    assert get_repo(str(repo)) is None and load_config().declined_tools == said_no
+
+    for args in ([str(repo), "--dry-run"], [str(repo), "--keep-registration"], ["--graph", "shop"]):
+        result = forget(*args)
+        assert result.exit_code == 1 and "no such graph" in result.output, args
+        assert load_config().declined_tools == said_no
+    result = forget(str(repo))
+    assert result.exit_code == 0, result.output
+    assert result.output == f"{repo} has no graph to delete. Auryn will ask about its missing tools again.\n"
+    assert load_config().declined_tools == ()
+    assert "no such graph" in forget(str(repo)).output  # nothing left to clear
+    assert "Install it now?" in ingest_dir(repo, answer="n\n")
+
+    assert get_repo(str(repo)) is not None  # this ingest registered it: forget leaves both, as before
+    assert "no such graph" in forget(str(repo)).output and load_config().declined_tools == said_no
 
 
 def test_with_nobody_to_ask_nothing_is_installed(tmp_path, machine, ingest_dir):
