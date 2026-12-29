@@ -690,10 +690,16 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
 
 # -- related: one line per node, nothing cut ---------------------------------------------------
 
-_CALLS_BETWEEN = ("MATCH (a:Entity) WHERE a.id IN $callers MATCH (a)-[r:CALLS]->(b:Entity) WHERE b.id IN $callees "
-                  "RETURN a.id, b.id, properties(r)")
-_CALLERS_CHUNK = 500
 _MAX_NODE_SITES = 3  # call sites printed under one node (a node may call several members of a class)
+# For each node m of $shown: how many calls join it to $own, and the first ones, the only ones printed. A node can be
+# joined to thousands of a big file's functions. A call to a method of $across counts for the nodes of $dispatched only.
+_CALLS_WITH = ("MATCH (m:Entity) WHERE m.id IN $shown MATCH {calls} WHERE n.id IN $own AND size(r.lines) > 0 "
+               "AND (NOT n.id IN $across OR m.id IN $dispatched) WITH m, n, r ORDER BY r.lines, n.id "
+               f"WITH m, count(r) AS total, collect(r)[0..{_MAX_NODE_SITES}] AS first "
+               "RETURN m.id, total, [c IN first | [startNode(c).id, endNode(c).id, properties(c)]]")
+_CALLS_IN = _CALLS_WITH.replace("{calls}", "(m)-[r:CALLS]->(n:Entity)")
+_CALLS_OUT = _CALLS_WITH.replace("{calls}", "(m)<-[r:CALLS]-(n:Entity)")
+_SHOWN_CHUNK = 500
 _OTHER_IN = "MATCH (n:Entity {id: $id})<-[r]-() WHERE NOT type(r) IN $followed RETURN type(r), count(*)"
 _OTHER_OUT = "MATCH (n:Entity {id: $id})-[r]->() WHERE NOT type(r) IN $followed RETURN type(r), count(*)"
 
@@ -715,18 +721,20 @@ def _related_call_sites(graph, center: Hit, own: dict[str, bool], pairs: list[tu
         if way == "in" and any(rec.get("via_dispatch") for rec, _ in near.values()):
             ifaces, bases = gq._dispatch_sources(graph, sorted(i for i, callable_ in own.items() if callable_))
             across = {*ifaces, *bases} - own.keys()
-        ends = sorted({*own, *across})
-        callers, callees = (sorted(near), ends) if way == "in" else (ends, sorted(near))
-        edges = []
-        for i in range(0, len(callers), _CALLERS_CHUNK):
-            edges += [gq.serialize_edge_lean(a, b, "CALLS", props) for a, b, props in graph.ro_query(
-                _CALLS_BETWEEN, {"callers": callers[i:i + _CALLERS_CHUNK], "callees": callees},
-                timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        params = {"own": sorted({*own, *across}), "across": sorted(across),
+                  "dispatched": sorted(i for i, (rec, _) in near.items() if rec.get("via_dispatch"))}
+        shown_ids, totals, edges = sorted(near), {}, []
+        for i in range(0, len(shown_ids), _SHOWN_CHUNK):
+            for nid, total, first in graph.ro_query(
+                    _CALLS_IN if way == "in" else _CALLS_OUT, {**params, "shown": shown_ids[i:i + _SHOWN_CHUNK]},
+                    timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set:
+                totals[nid] = total
+                edges += [gq.serialize_edge_lean(a, b, "CALLS", props) for a, b, props in first]
         sites: dict[str, list[tuple]] = {}
         for e in gq._add_call_evidence(graph, edges):
-            rec, h = near[e["from"] if way == "in" else e["to"]]
+            h = near[e["from"] if way == "in" else e["to"]][1]
             lines = [n for n in e.get("lines") or [] if isinstance(n, int)]
-            if not lines or (e["to"] in across and not rec.get("via_dispatch")):
+            if not lines:
                 continue
             path = e.get("file") if way == "out" else None
             if direction == "out" and path == center.path:
@@ -735,16 +743,15 @@ def _related_call_sites(graph, center: Hit, own: dict[str, bool], pairs: list[tu
             sites.setdefault(h.id, []).append((path or "", lines, code))
         for hid, found in sites.items():
             found.sort(key=lambda site: site[:2])
-            shown = [_site_text(lines, code, path) for path, lines, code in found[:_MAX_NODE_SITES]]
-            if len(found) > _MAX_NODE_SITES:
-                shown.append(f"      +{len(found) - _MAX_NODE_SITES} more calls")
+            shown = [_site_text(lines, code, path) for path, lines, code in found]
+            if totals[hid] > len(found):
+                shown.append(f"      +{totals[hid] - len(found)} more calls")
             near[hid][1].sites += shown
 
 
 def _hops(rec: dict, way: str) -> int:
-    """How many calls away a `related` record is in the direction `way`; 1 when the walk didn't record it."""
-    member = (rec.get("members") or {}).get(way)
-    return int((member or rec).get("hop") or 1)
+    """How many links away a `related` record is in the direction `way`; 1 when the walk didn't record it."""
+    return int((rec.get("hops") or {}).get(way) or rec.get("hop") or 1)
 
 
 def _related_tag(rec: dict, direction: str, calls: bool) -> str:
@@ -757,6 +764,7 @@ def _related_tag(rec: dict, direction: str, calls: bool) -> str:
     roles = []
     for way, role, near, far in (("in", "caller", "calls", "reaches"), ("out", "callee", "called by", "reached from")):
         by = "/".join(links.get(way, ()))
+        at = f" at hop {_hops(rec, way)}" if rec.get("hops") else ""  # the line's own `(hop N)` is the nearer one's
         if way in members:
             names = members[way]["names"]
             named = ", ".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "")
@@ -765,9 +773,9 @@ def _related_tag(rec: dict, direction: str, calls: bool) -> str:
             else:
                 tags.append(f"{by}{'' if way == 'in' else ' of'} {named}" if by else f"{near} {named}")
         elif by:
-            tags.append(f"{by} {way}" if direction == "both" else by)
+            tags.append(f"{by} {way}{at}" if direction == "both" else by)
         elif direction == "both" and not members and (rec.get("direction") or "both") in (way, "both"):
-            roles.append(role)
+            roles.append(role + at)
     if roles:
         tags.append(" and ".join(roles) if calls else rec.get("direction") or "both")
     if links and label and label not in gq.CALLABLE_LABELS:

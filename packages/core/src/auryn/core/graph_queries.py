@@ -1339,7 +1339,7 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
 # step. `DEFINES` can't be: a Go, Java, Rust, C++ or Lean File also DEFINES the Package, Module or Namespace it
 # is a part of, and that node HAS the functions of all the other files.
 _HOLDS = f"{_CONTAINS}|HAS_PROCEDURE|HAS_THEOREM|HAS_MODULE|HAS_SUBMODULE"
-_HELD = (f"MATCH (c:Entity {{id: $id}})-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
+_HELD = (f"MATCH (c:Entity {{id: $id}})-[:{_HOLDS}*1..]->(m:Entity) "
          "RETURN DISTINCT m.id, m.name, labels(m)")
 # Links to what a node is made of but doesn't answer for: a Go or Java build module's packages (most of a repository),
 # a Cargo package's crates, a C# solution's projects, and the packages and namespaces below one.
@@ -1365,7 +1365,7 @@ _FILE_HOLDS = (
 )
 # What a file's types hold, without what another file defines: a Go method, a C++ method defined out of line,
 # a method of a reopened Ruby class or a Swift extension (those carry their own `file_path`, C# `file`).
-_HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..{_CONTAINS_DEPTH}]->(m:Entity) "
+_HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..]->(m:Entity) "
                   "WHERE NOT ()-[:DEFINES|DECLARES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
                   "AND (coalesce(m.file_path, m.file) IS NULL OR coalesce(m.file_path, m.file) = $path) "
                   "RETURN DISTINCT m.id, m.name, labels(m)")
@@ -1401,13 +1401,14 @@ def _callables_at(graph: Graph, read: Callable[..., list[tuple]], file_id: str, 
     # a longer project id that starts the same (`csharp://shop/api` and `csharp://shop/api.tests`)
     others = graph.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $project AND p.id <> $project RETURN p.id",
                             {"project": project}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-    theirs = tuple(f"{pid}{sep}" for (pid,) in others for sep in "/.")
+    ours, theirs = [f"{project}/", f"{project}."], [f"{pid}{sep}" for (pid,) in others for sep in "/."]
     rows: list[tuple] = []
     for label in ("Function", "Method"):  # by label: `file_path` has no index
-        rows += read(f"MATCH (m:{label}) WHERE m.file_path = $path OR m.file = $path RETURN m.id, m.name, labels(m)",
-                     path=path)
-    ours = (f"{project}/", f"{project}.")
-    return [r for r in rows if str(r[0]).startswith(ours) and not str(r[0]).startswith(theirs)]
+        # by project in the query: `read` cuts a long reply, and another project's functions must not fill it
+        rows += read(f"MATCH (m:{label}) WHERE (m.file_path = $path OR m.file = $path) "
+                     "AND any(p IN $ours WHERE m.id STARTS WITH p) AND NOT any(p IN $theirs WHERE m.id STARTS WITH p) "
+                     "RETURN m.id, m.name, labels(m)", path=path, ours=ours, theirs=theirs)
+    return rows
 
 
 def _kotlin_functions_unlinked(graph: Graph, file_id: str) -> bool:
@@ -1587,7 +1588,8 @@ def related_uses(graph: Graph, node_id: str, direction: str = "in", max_depth: i
     """`related` when no edge type is named: what uses `node_id` ("in"), or what it uses ("out"), over every link of
     the graph but the structure ones (`use_links`), nearest first. A class, struct, interface, file or module
     answers for everything it holds (`_answers_for`); links between those are left out. `_uses_of_all` says what a
-    record carries.
+    record carries. For a node found in both directions `hop` is the nearer of the two, and `hops` gives each when
+    they differ.
 
     Returns `related`'s answer (None if `node_id` is unknown), and {id: is it callable} of the node and what it
     holds. When the server cuts replies and this connection can't lift that, `truncated` and `server_capped` are
@@ -1614,6 +1616,8 @@ def related_uses(graph: Graph, node_id: str, direction: str = "in", max_depth: i
             prev = seen.setdefault(nid, rec)
             if prev is not rec:  # it uses one of them and is used by another
                 prev["direction"] = "both"
+                if prev["hop"] != rec["hop"]:
+                    prev["hops"] = {"in": prev["hop"], "out": rec["hop"]}
                 prev["hop"] = min(prev["hop"], rec["hop"])
                 for key in ("members", "links"):
                     if key in rec:

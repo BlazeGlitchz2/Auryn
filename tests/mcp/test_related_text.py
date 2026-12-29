@@ -294,6 +294,20 @@ def test_a_linked_function_does_not_hide_those_that_only_carry_the_path(falkordb
     assert "puller [calls tied]" in text and "pusher [calls loose]" in text
 
 
+def test_another_projects_functions_do_not_fill_the_reply(graph, monkeypatch):
+    # Both projects have a `lib/util.rb`. The other one's nine functions are over the most a file may hold.
+    monkeypatch.setattr(gq, "_MAX_MEMBERS", 5)
+    for project, functions in (("ruby://other", 9), ("ruby://shop", 1), ("ruby://shop/api", 9)):
+        graph.query("CREATE (:Project:Entity {id: $p}), "
+                    "(:File:Entity {id: $p + '/file/lib/util.rb', path: 'lib/util.rb'}) "
+                    "WITH 1 AS one UNWIND range(1, $n) AS i "
+                    "CREATE (:Function:Entity {id: $p + '/f' + toString(i), name: 'f', file_path: 'lib/util.rb'})"
+                    "<-[:CALLS]-(:Function:Entity {id: $p + '/c' + toString(i), name: 'c'})",
+                    {"p": project, "n": functions})
+    answer, _own = gq.related_uses(graph, "ruby://shop/file/lib/util.rb")
+    assert [r["id"] for r in answer["related"]] == ["ruby://shop/c1"] and "hint" not in answer
+
+
 @pytest.mark.parametrize("project, searched", [
     ("ruby://shop", True), ("swift://shop", True), ("csharp://shop/api", True),
     ("go://shop", False), ("java://shop", False), ("kotlin://shop", False), ("docker://shop", False),
@@ -380,6 +394,18 @@ def test_a_module_holds_the_modules_nested_in_it(falkordb_connection, graph, lin
     assert "opener [calls open]" in first and "charger" not in first
     second = _related(server, node_id="ruby://shop/file/charges.rb")
     assert "charger [calls run]" in second and "opener" not in second
+
+
+@pytest.mark.parametrize("node_id", ["t0", "f"])
+def test_members_nested_deep_are_not_left_out(graph, node_id):
+    # a class in a class, twelve deep, each with a method that has a caller; the file only defines the outer one
+    graph.query("CREATE (:File:Entity {id: 'f', path: 'a.ts'})-[:DEFINES]->(:Class:Entity {id: 't0', name: 't0'})")
+    for i in range(1, 13):
+        graph.query("MATCH (outer:Class {id: 't' + toString($i - 1)}) CREATE (outer)-[:HAS_NESTED_TYPE]->"
+                    "(:Class:Entity {id: 't' + toString($i)})-[:HAS_METHOD]->(:Method:Entity {id: 'm' + toString($i)})"
+                    "<-[:CALLS]-(:Function:Entity {id: 'c' + toString($i)})", {"i": i})
+    answer, _own = gq.related_uses(graph, node_id)
+    assert {r["id"] for r in answer["related"]} == {f"c{i}" for i in range(1, 13)} and answer["through_members"] == 12
 
 
 def test_a_header_with_a_forward_declaration_does_not_hold_the_class(falkordb_connection, graph):
@@ -570,6 +596,24 @@ def test_both_directions_say_which_is_which(falkordb_connection, graph):
     assert "loop [caller and callee]\n      call L2: mid()\n      call mid.go:12: loop()" in text
 
 
+def test_a_node_nearer_in_one_direction_is_not_said_to_be_near_in_both(falkordb_connection, graph):
+    # up -> mid -> x -> up: `x` is called by `mid`, and calls it only through `up`. `keep` takes a `mid`, which
+    # calls it through `x`.
+    graph.query(
+        "CREATE (mid:Function {id: 'mid', name: 'mid'}), (up:Function {id: 'up', name: 'up'}), "
+        "(x:Function {id: 'x', name: 'x'}), (keep:Function {id: 'keep', name: 'keep'}), (up)-[:CALLS]->(mid), "
+        "(mid)-[:CALLS]->(x), (x)-[:CALLS]->(up), (x)-[:CALLS]->(keep), (keep)-[:DEPENDS_ON]->(mid)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    text = _related(server, node_id="mid", direction="both", max_depth=2)
+    assert "x [caller at hop 2 and callee at hop 1]" in text and "up [caller at hop 1 and callee at hop 2]" in text
+    assert "keep [DEPENDS_ON in at hop 1; callee at hop 2]" in text
+    got = json.loads(_related(server, node_id="mid", direction="both", max_depth=2, format="json"))["related"]
+    recs = {r["id"]: r for r in got}
+    assert recs["x"]["hop"] == 1 and recs["x"]["hops"] == {"in": 2, "out": 1}
+    assert "hops" not in {r["id"]: r for r in gq.related_uses(graph, "mid", "in", 2)[0]["related"]}["x"]
+
+
 def test_both_directions_of_a_class_keep_the_member_each_one_goes_with(falkordb_connection, graph):
     graph.query(
         "CREATE (k:Class {id: 'K', name: 'K', file_path: 'k.ts'}), "
@@ -598,6 +642,36 @@ def test_a_class_shows_the_call_lines_of_its_callers(falkordb_connection, graph)
     )
     text = _related(create_server(falkordb_connection, graph.name), node_id="K")
     assert "use [calls a, b]\n      call L10: k.a()\n      call L11: k.b()" in text
+
+
+@pytest.mark.parametrize("direction, first", [("in", "call L1"), ("out", "call k.ts:1")])
+def test_only_the_calls_printed_are_read(graph, monkeypatch, direction, first):
+    # `use` calls all ten methods of K, and all ten call it: three of the calls are printed under it.
+    graph.query("CREATE (k:Class:Entity {id: 'K', name: 'K'}), "
+                "(u:Function:Entity {id: 'use', name: 'use', file_path: 'u.ts'}) "
+                "WITH k, u UNWIND range(1, 10) AS i CREATE (k)-[:HAS_METHOD]->"
+                "(m:Method:Entity {id: 'm' + toString(i), name: 'm', file_path: 'k.ts'}), "
+                "(u)-[:CALLS {lines: [11 - i]}]->(m), (m)-[:CALLS {lines: [11 - i]}]->(u)")
+    read = []
+    add_evidence = gq._add_call_evidence
+    monkeypatch.setattr(gq, "_add_call_evidence", lambda g, edges: read.extend(edges) or add_evidence(g, edges))
+    answer, own = gq.related_uses(graph, "K", direction)
+    text = compact.related(graph, answer, direction=direction, default_edges=True, own=own)
+    assert first in text and "+7 more calls" in text and text.count("call ") == 3 and len(read) == 3
+
+
+def test_a_direct_caller_shows_only_its_direct_call(graph):
+    # `u` calls the method itself and, elsewhere, the interface method it implements.
+    graph.query(
+        "CREATE (:Interface:Entity {id: 'I'})-[:HAS_METHOD]->(im:Method:Entity {id: 'I.read', name: 'read'}), "
+        "(c:Class:Entity {id: 'C'})-[:HAS_METHOD]->(cm:Method:Entity {id: 'C.read', name: 'read'}), "
+        "(u:Function:Entity {id: 'u', name: 'u'}), (u)-[:CALLS {lines: [2]}]->(cm), (u)-[:CALLS {lines: [5]}]->(im), "
+        "(w:Function:Entity {id: 'w', name: 'w'})-[:CALLS {lines: [7]}]->(im)"
+    )
+    graph.query("MATCH (c {id: 'C'}), (i {id: 'I'}) CREATE (c)-[:IMPLEMENTS]->(i)")
+    answer, own = gq.related_uses(graph, "C.read")
+    text = compact.related(graph, answer, direction="in", default_edges=True, own=own)
+    assert "call L2" in text and "L5" not in text and "w [via interface]\n      call L7" in text
 
 
 def test_a_call_to_another_symbol_of_that_name_is_not_shown_as_the_call(falkordb_connection, graph):
