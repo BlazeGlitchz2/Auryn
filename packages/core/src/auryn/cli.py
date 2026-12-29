@@ -857,7 +857,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         done = "resynced" if plan[0] == "resync" and not new_backend else "indexed"
         _say(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
              f"{_shell_command(['auryn', *plan[2]])}")
-        for tool in wanted_tools:  # their yes came before the database was known to be missing
+        for tool in tools:  # also those with a yes, which came before the database was known to be missing
             _say(f"Not installed either, for exact {tool.language} call links: {_install_hint(plan[1], tool)}")
     elif index and plan is not None:
         installed = _install_deep_tools(plan[1], wanted_tools)
@@ -1515,7 +1515,7 @@ def _unregister_empty(folder: str) -> bool:
 
     try:
         lifecycle.unwire_commit_hooks(folder)
-        unregister_repo(folder)
+        unregister_repo(folder, keep_declined=True)
         return True
     except Exception:  # noqa: BLE001 -- registered as `ingest dir` leaves it; the install must not fail
         return False
@@ -3226,9 +3226,9 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
     try:
         plan = lifecycle.plan_forget(client, graph_name, project)
     except lifecycle.ForgetError as e:
-        # An ingest that failed before it made a graph leaves only the no to a missing tool (see _ask_deep_tools).
-        if (not graph_opt and reg is None and not dry_run and not keep_registration
-                and graph_name not in client.list_graphs()
+        # An ingest that failed before the graph held the repo leaves only the no to a missing tool (_ask_deep_tools).
+        if (isinstance(e, lifecycle.NothingToForget)
+                and not graph_opt and reg is None and not dry_run and not keep_registration
                 and any(folder == str(root) for folder, _ in load_config().declined_tools)):
             unregister_repo(str(root))
             _say(f"{root} has no graph to delete. Auryn will ask about its missing tools again.")

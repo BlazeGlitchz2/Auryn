@@ -66,7 +66,10 @@ def _program(which: str, root: str, folders: tuple[str, ...] = ()) -> str | None
     `..` after a symlink keeps its meaning, so the path that is checked is the one that runs."""
     found = find_on_path(which, folders)
     if found and not os.path.isabs(found):
-        found = os.path.join(os.getcwd(), found)
+        try:
+            found = os.path.join(os.getcwd(), found)
+        except OSError:  # the working folder was deleted: what is relative to it can't be placed
+            return None
     return found if found and not is_inside(found, root) else None
 
 
@@ -200,12 +203,13 @@ def install(tool: DeepTool, root: str | Path) -> str | None:
     program = tool.installer(root)
     if program is None:
         return f"`{tool.install[0]}` is not on PATH"
-    with tempfile.TemporaryDirectory() as empty:  # not the repo, whose own settings could change what is installed
-        try:
+    try:
+        # Not in the repo, whose own settings could change what is installed.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty:
             code = subprocess.run([program, *tool.install[1:]], cwd=root if tool.in_repo else empty, check=False,
                                   env={**os.environ, "PATH": _path_outside(root)}).returncode
-        except OSError as e:
-            return f"could not run `{tool.install[0]}`: {e}"
+    except OSError as e:
+        return f"could not run `{tool.install[0]}`: {e}"
     if code:
         return f"`{tool.command}` ended with exit code {code}"
     return None if tool.found(root) else "it was installed, but its folder is not on PATH"
@@ -218,19 +222,20 @@ def for_agent(root: str) -> dict | None:
 
     try:
         declined = load_config().declined_tools
-        tools = [tool for tool in missing(root) if (root, tool.name) not in declined]
+        listed = []
+        for tool in missing(root):
+            if (root, tool.name) in declined:
+                continue
+            entry = {"language": tool.language, "tool": tool.name, "install": tool.command,
+                     "run_in": "the repository" if tool.in_repo else "an empty folder"}  # as `install` does
+            if tool.installer(root) is None:
+                entry["needs_first"] = tool.install[0]
+            listed.append(entry)
     except Exception:  # noqa: BLE001 -- the graph is built: a hint must not turn that into an error
         logger.debug("could not look for the deep pass's tools", exc_info=True)
         return None
-    if not tools:
+    if not listed:
         return None
-    listed = []
-    for tool in tools:
-        entry = {"language": tool.language, "tool": tool.name, "install": tool.command,
-                 "run_in": "the repository" if tool.in_repo else "an empty folder"}  # as `install` does
-        if tool.installer(root) is None:
-            entry["needs_first"] = tool.install[0]
-        listed.append(entry)
     return {
         "ask_user": ("Calls in these languages are linked by name only, so some callers can be missing. Ask the user "
                      "whether to install these tools for exact links, and install nothing without a yes. After a yes, "

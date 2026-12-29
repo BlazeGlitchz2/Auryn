@@ -23,6 +23,7 @@ from auryn.core.app_config import (
     AgentRegistration, RepoRegistration, decline_tool, get_repo, load_config, register_repo, unregister_repo,
 )
 from auryn.core.parser_version import tool_stamp
+from auryn.core.project import default_graph_name
 from auryn.core.source_filter import SourceFilter
 
 GO = "go install github.com/scip-code/scip-go/cmd/scip-go@latest"
@@ -524,6 +525,23 @@ def test_a_no_goes_with_a_repo_that_was_never_registered(tmp_path):
     assert load_config().declined_tools == (("/bank", "scip-go"),)
 
 
+def test_only_forget_clears_a_no(tmp_path, monkeypatch):
+    """`auryn install` takes back the registration of a first index that left the graph empty. The no stays:
+    it is the user's. `forget` clears it, though that graph is there and holds no repo."""
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    decline_tool(str(repo), "scip-go")
+    register_repo(RepoRegistration(local_dir=str(repo)))
+    assert cli_module._unregister_empty(str(repo))
+    assert get_repo(str(repo)) is None and load_config().declined_tools == ((str(repo), "scip-go"),)
+
+    empty = SimpleNamespace(ro_query=lambda query: SimpleNamespace(result_set=[]))
+    monkeypatch.setattr(cli_module, "connect_client", lambda config: SimpleNamespace(
+        list_graphs=lambda: [default_graph_name(repo)], select_graph=lambda name: empty))
+    result = CliRunner().invoke(cli, ["forget", "--yes", "--host", "db", str(repo)])
+    assert result.exit_code == 0 and "Auryn will ask about its missing tools again." in result.output, result.output
+    assert load_config().declined_tools == ()
+
+
 def test_forget_clears_a_no_when_no_graph_was_built(tmp_path, machine, ingest_dir, monkeypatch):
     """A no, then an ingest that fails before it makes a graph: `forget` said "no such graph", and the
     no stayed."""
@@ -585,6 +603,19 @@ def test_the_command_that_must_run_in_the_repo_says_so(tmp_path, machine, ingest
             "rustup component add rust-analyzer") in ingest_dir(repo)
     _program(machine / "rustup", "import sys; sys.exit(1)")
     assert f"install rust-analyzer (run it in {repo}):  rustup component add rust-analyzer\n" in ingest_dir(repo)
+
+
+def test_without_a_temp_folder_the_ingest_goes_on(tmp_path, machine, ingest_dir, monkeypatch):
+    repo = _repo(tmp_path / "shop", {"main.go": 1})
+    _go(machine, tmp_path / "home")
+
+    def full(**options):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(deep_tools.tempfile, "TemporaryDirectory", full)
+    output = ingest_dir(repo, answer="y\n")
+    assert "Could not set up scip-go: could not run `go`: No space left on device. The graph is built without it." in output
+    assert ingest_dir.ingested == [False]
 
 
 def test_an_ingest_that_fails_still_shows_the_command(tmp_path, ingest_dir):
@@ -694,11 +725,12 @@ def test_install_asks_about_tools_only_in_view(tmp_path, machine, setup):
     assert f"For exact links, install scip-go:  {GO}\n" in output
 
 
-def test_install_names_the_tool_it_could_not_install_for_want_of_the_database(tmp_path, machine, setup, monkeypatch):
+@pytest.mark.parametrize("args, answer", [((), "y\ny\n"), ((), "y\nn\n"), (("-y",), None)], ids=["yes", "no", "not asked"])
+def test_install_names_the_missing_tools_without_the_database_too(tmp_path, machine, setup, monkeypatch, args, answer):
     _go(machine, tmp_path / "home")
     monkeypatch.setattr(cli_module, "_install_local_database", lambda: False)
     monkeypatch.setattr("auryn.core.platform_support.unsupported_platform", lambda: None)
-    output = setup.run(answer="y\ny\n", backend=("--backend", "local"))
+    output = setup.run(*args, answer=answer, backend=("--backend", "local"))
     assert setup.events == [] and not (tmp_path / "home" / "ran.txt").exists()
     assert f"Not installed either, for exact Go call links: scip-go:  {GO}\n" in output
 
@@ -762,6 +794,28 @@ def test_the_agent_is_told_what_to_ask(tmp_path, machine):
     assert "needs_first" not in deep_tools.for_agent(repo)["tools"][0]
     decline_tool(repo, "scip-go")
     assert deep_tools.for_agent(repo) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows deletes no folder that is in use")
+def test_a_deleted_working_folder_does_not_fail_a_finished_ingest(tmp_path, machine, monkeypatch):
+    """The tools are named after the graph is built. A program found through a relative PATH entry can't be
+    placed any more then."""
+    repo = str(_repo(tmp_path / "shop", {"main.go": 1}))
+    _go(machine, tmp_path / "home")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "bin")
+    [tool] = deep_tools.missing(repo)
+    assert tool.installer(repo)
+
+    def deleted():
+        raise FileNotFoundError(2, "No such file or directory")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "getcwd", deleted)
+        assert deep_tools.for_agent(repo)["tools"][0]["needs_first"] == "go"
+        assert "it needs `go`" in cli_module._install_hint(repo, tool)
+    monkeypatch.setattr(deep_tools.DeepTool, "installer", lambda self, root: 1 / 0)
+    assert deep_tools.for_agent(repo) is None  # any other failure: no hint, and no error
 
 
 def test_the_agent_is_told_nothing_when_nothing_is_missing(tmp_path, monkeypatch):
