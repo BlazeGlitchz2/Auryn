@@ -16,6 +16,7 @@ yet -> vector-only.
 from __future__ import annotations
 
 import logging
+import shlex
 
 from auryn.core.embeddings.embedder import Embedder
 from auryn.core.graph_client import GraphWriter
@@ -28,11 +29,16 @@ default. Larger k flattens the contribution of top ranks (less winner-take-all).
 
 DEFAULT_RETURN_PROPERTIES = ("name", "qualified_name", "doc", "source")
 
-NO_VECTORS = ("this graph has no embeddings yet. They are normally built in the background after indexing; if "
-              "they don't appear, `auryn embed --graph-name {}` builds them or says why it can't.")
-"""Why a graph without a vector index is searched by keywords only, as the user reads it; takes the
-graph's name. A search can't tell whether the background pass is running, failed or is switched off, so
-the text has to be true for each, and leads to the command that gives the reason."""
+
+def no_vectors_reason(graph_name: str) -> str:
+    """Why a graph without a vector index is searched by keywords only, as the user or agent reads it. A
+    search can't tell whether the background pass is running, failed or is switched off, so the text has
+    to be true for each, and leads to the command that gives the reason. Anyone who can create a graph
+    picks its name, so only a plain word goes into the command: other names may hold a second command,
+    or text that steers the agent."""
+    name = graph_name if shlex.quote(graph_name) == graph_name else "<graph>"
+    return ("this graph has no embeddings yet. They are normally built in the background after indexing; if "
+            f"they don't appear, `auryn embed --graph-name {name}` builds them or says why it can't.")
 
 
 def rrf_fuse(ranked_id_lists: list[list[str]], k: int = RRF_K) -> list[tuple[str, float]]:
@@ -72,7 +78,7 @@ def hybrid_search(
             if writer.vector_index_dim() is not None:
                 vector = writer.knn_search(embedder.embed_query(query), n, return_properties=return_properties)
             elif notes is not None:
-                notes.append(NO_VECTORS.format(writer._graph.name))
+                notes.append(no_vectors_reason(writer._graph.name))
         except Exception as exc:  # model unavailable (offline / not installed, API down) -> lexical-only
             logger.debug("hybrid_search: vector ranker unavailable; lexical-only", exc_info=True)
             if notes is not None:
