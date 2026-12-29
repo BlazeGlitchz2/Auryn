@@ -533,7 +533,8 @@ def test_forget_clears_a_no_when_no_graph_was_built(tmp_path, machine, ingest_di
     said_no = ((str(repo), "scip-go"),)
 
     def forget(*args):
-        return CliRunner().invoke(cli, ["forget", "--yes", *args])
+        # With --host no local database is started: native Windows has none.
+        return CliRunner().invoke(cli, ["forget", "--yes", "--host", "db", *args])
 
     with monkeypatch.context() as m:
         m.setattr("auryn.core.ingest.ingest_directory", lambda *a, **k: 1 / 0)
