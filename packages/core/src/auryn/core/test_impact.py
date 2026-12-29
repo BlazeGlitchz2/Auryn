@@ -1471,6 +1471,10 @@ def unrecorded_children(graph, project: str | None = None) -> list[str]:
 
 
 NEVER_LISTED = "never recorded (no runner lists it)"
+# why select_tests takes a test whatever changed (its last run, the graph, the list): none of them
+# says a change selects it
+UNCONDITIONAL = frozenset({"failed last run", "skipped when recorded", "no node in the graph", NEVER_LISTED,
+                           "starts processes whose coverage wasn't recorded"})
 
 
 def never_listed_tests(graph, project: str | None = None) -> list[str]:
@@ -7043,6 +7047,46 @@ _BINDS_DYNAMICALLY = re.compile(r"\b(globals|exec|locals|vars)\s*\(|(?<!\bmonkey
                                 r"|\bMonkeyPatch\b")
 
 
+def _binds_dynamically(text: str) -> bool:
+    """Whether Python source may bind names at run time (`_BINDS_DYNAMICALLY`), read in its code, not
+    its strings or comments -- unless its code reaches a name by a string (`getattr(m, "__dict__")`,
+    `eval("globals()")`): then its strings count too."""
+    code = _code_only(text)
+    return bool(_BINDS_DYNAMICALLY.search(code) or _RUNS_CODE.search(code)
+                or (_BY_STRING.search(code) and _BINDS_DYNAMICALLY.search(text)))
+
+
+# `exec` named in code but not called (`run = exec`): whatever string it runs may define a test
+_RUNS_CODE = re.compile(r"\bexec\b")
+
+
+# code that reaches a name or runs code given as a string, called or named
+_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|__getattribute__|compile|__import__|import_module|__builtins__|builtins)\b")  # (an alias too: `g = getattr`)
+
+
+def _code_only(text: str) -> str:
+    """Python source with its strings and comments blanked (same lines and columns): a test file
+    holding code as data (`SRC = "...globals()[name]..."`) binds nothing by it. Source that doesn't
+    tokenize comes back whole."""
+    import io
+    import tokenize
+
+    blank = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
+    lines = io.StringIO(text).readlines()  # the tokenizer's lines: not split at a form feed or U+2028
+    try:
+        toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type in blank]
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    for t in toks:
+        (r0, c0), (r1, c1) = t.start, t.end
+        for r in range(r0, r1 + 1):
+            line = lines[r - 1]
+            a = c0 if r == r0 else 0
+            b = c1 if r == r1 else len(line.rstrip("\r\n"))
+            lines[r - 1] = line[:a] + " " * (b - a) + line[b:]
+    return "".join(lines)
+
+
 def _is_folder(source_root, path: str) -> bool | None:
     """Whether `path` is a folder of the new side (a Go id's package): a checkout's, on disk; a
     commit's, by the files its reader lists (`files`, cli's `read`); None when it can't tell."""
@@ -7092,7 +7136,7 @@ def drop_removed_tests(sel: Selection, source_root) -> Selection:
             text = _read(source_root, path)
             # missing, and no folder either (a Go id names its package's): gone
             scopes[path] = False if text is None and _is_folder(source_root, path) is False else None
-            if text is not None and path.endswith(".py") and not _BINDS_DYNAMICALLY.search(text):
+            if text is not None and path.endswith(".py") and not _binds_dynamically(text):
                 try:
                     scopes[path] = _python_module_scope(ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError):
