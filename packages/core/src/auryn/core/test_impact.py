@@ -3248,6 +3248,147 @@ def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
     return found
 
 
+@dataclass
+class _ClassTests:
+    """What _class_of_tests tells of a changed method of a test class recorded per test."""
+    name: str                       # its class's
+    rids: list[str]                 # the runner ids of the tests of its class and the classes extending it
+    keys: set[tuple[str, str]]      # those classes, as (file, name): what a runner id names them by
+    outside: bool                   # something outside those classes may call it
+    names: set[str]                 # its name, and those of the methods of those classes calling it
+    members: set[str]               # the ids of those classes' methods
+    inherited: dict[str, str]       # the methods of the classes its class extends: id -> file
+    above: set[str]                 # the files of the classes those classes extend
+    unresolved: set[tuple[str, str]]  # (file, base) of each base of theirs no pass resolved
+
+
+_CLASS_DEPTH = 8  # EXTENDS hops followed from a test class, up and down; deeper: the fallbacks stay
+
+
+def _subtypes_of(graph, ids: list[str], depth: int) -> tuple[dict[str, set[str]], bool]:
+    """({type id: the types extending or implementing it, up to `depth` levels}, whether some go
+    deeper): walked a level at a time, each type once (see _supertypes)."""
+    down: dict[str, set[str]] = {}
+    frontier = set(ids)
+    for _ in range(depth):
+        todo = [i for i in frontier if i not in down]
+        if not todo:
+            break
+        for i in todo:
+            down[i] = set()
+        for i, sub in _rows(graph, "UNWIND $ids AS id MATCH (s)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
+                                   "RETURN DISTINCT id, s.id", todo):
+            if sub:
+                down[i].add(sub)
+        frontier = {s for i in todo for s in down[i]}
+    deeper = bool([i for i in frontier if i not in down]) and bool(_rows(
+        graph, "UNWIND $ids AS id MATCH (s)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) RETURN s.id LIMIT 1",
+        [i for i in frontier if i not in down]))
+    out: dict[str, set[str]] = {}
+    for start in ids:
+        seen: set[str] = set()
+        level = down.get(start, set())
+        while level - seen:
+            level = level - seen
+            seen |= level
+            level = {s for x in level for s in down.get(x, ())}
+        out[start] = seen
+    return out, deeper
+
+
+def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
+    """The methods among `ids` of a class that is not itself a test while its methods are (tests
+    recorded one by one, `file::Class::test`; #1399): its setup and teardown (`setup_class`,
+    `setUp`, `setup_method`, a `@BeforeEach`) and its helpers run in its tests, and in those of
+    every class extending it, which inherit them -- each by an id of that class (an inherited test
+    method's node holds one per class). Only a class one of whose tests (or a subclass's) is
+    recorded. Outside: a caller over CALLS that is no method of those classes, or one reached
+    through such methods (a module's function calling a helper that calls it), a hierarchy deeper
+    than _CLASS_DEPTH, or a class of it whose file or name the graph lacks (its tests can't all be
+    told): what runs it there is not one of these tests. Hierarchies are walked a level at a time,
+    each type once: interfaces multiply the paths of a variable-length match."""
+    out: dict[str, _ClassTests] = {}
+    if not ids:
+        return out
+    owner: dict[str, str] = {}
+    info: dict[str, tuple[str | None, str | None, bool, list[str]]] = {}  # id -> name, path, is_test, test_ids
+    unresolved_of: dict[str, set[str]] = {}  # class id -> its bases no pass resolved
+    for mid, kid in _rows(graph, "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) "
+                                 "WHERE coalesce(k.is_test, false) <> true RETURN id, k.id", ids):
+        owner[mid] = kid
+    if not owner:
+        return out
+    kids = sorted(set(owner.values()))
+    subs, deeper = _subtypes_of(graph, kids, _CLASS_DEPTH)
+    classes = sorted(set(kids) | {c for k in kids for c in subs.get(k, ())})
+    near = _supertypes(graph, classes, _CLASS_DEPTH)  # (of every class: a subclass's mixins too)
+    high = {c for c, ups in _supertypes(graph, classes, _CLASS_DEPTH + 1).items() if len(ups) > len(near[c])}
+    ups = near  # whose test methods each class inherits
+    holders = sorted(set(classes) | {a for c in classes for a in ups.get(c, ())})
+    for cid, name, path, is_test, tids, unresolved in _rows(
+            graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
+                   "RETURN id, c.name, coalesce(c.file_path, c.path), c.is_test, c.test_ids, c.unresolved_bases", holders):
+        info[cid] = (name, path, bool(is_test), list(tids or ()))
+        unresolved_of[cid] = {str(b) for b in unresolved or ()}
+    methods: dict[str, set[str]] = defaultdict(set)  # class id -> its methods' ids
+    method_name: dict[str, str] = {}
+    test_ids_of: dict[str, list[str]] = defaultdict(list)  # class id -> its test methods' runner ids
+    for cid, mid, mname, is_test, tids in _rows(
+            graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:HAS_METHOD]->(m) "
+                   "RETURN id, m.id, m.name, m.is_test, m.test_ids", holders):
+        methods[cid].add(mid)
+        method_name[mid] = mname
+        if is_test:
+            test_ids_of[cid] += list(tids or ())
+    tests_of: dict[str, set[str]] = defaultdict(set)
+    for cid in classes:
+        name, path, is_test, own = info.get(cid, (None, None, False, []))
+        if is_test:  # a subclass that is a test itself (C#, per class): its ids are its own
+            tests_of[cid].update(own)
+        for r in (r for a in [cid, *ups.get(cid, ())] for r in test_ids_of.get(a, ())):  # those under this class
+            if _test_class_of(r) == (path, name):
+                tests_of[cid].add(r)
+    for mid, kid in owner.items():
+        cs = [kid, *sorted(subs.get(kid, ()))]
+        rids = sorted({r for c in cs for r in tests_of.get(c, ())})
+        if not rids:
+            continue
+        told = [(info.get(c, (None, None))[1], info.get(c, (None, None))[0]) for c in cs]
+        members = {m for c in cs for m in methods.get(c, ())}
+        # its callers, and through those of them that are methods of these classes, theirs
+        outside = deeper or bool(high & set(cs)) or not all(f and n for f, n in told)
+        seen, frontier = {mid}, {mid}
+        for _ in range(_STATIC_DEPTH):
+            if outside or not frontier:
+                break
+            nxt = set()
+            for cid, oid in _rows(graph, "UNWIND $ids AS id MATCH (c)-[:CALLS]->(:Entity {id: id}) "
+                                         "OPTIONAL MATCH (o)-[:HAS_METHOD]->(c) RETURN DISTINCT c.id, o.id", list(frontier)):
+                if cid not in members:
+                    outside = True
+                elif cid not in seen:
+                    seen.add(cid)
+                    nxt.add(cid)
+            frontier = nxt
+        outside = outside or bool(frontier)  # a chain longer than the walk: unknown
+        bases = {a for c in cs for a in ups.get(c, ())} - set(cs)  # (of every class of them: a mixin too)
+        inherited = {m: info.get(a, (None, None))[1] or "" for a in bases for m in methods.get(a, ()) if m not in members}
+        above = {info.get(a, (None, None))[1] or "" for a in bases}
+        outside = outside or not all(inherited.values()) or not all(above)
+        out[mid] = _ClassTests(info.get(kid, (None,))[0] or "", rids, {(f, n) for f, n in told if f and n}, outside,
+                               {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members,
+                               inherited, above,
+                               {(info.get(c, (None, None))[1] or "", b) for c in set(cs) | bases
+                                for b in unresolved_of.get(c, ())})
+    return out
+
+
+def _test_class_of(rid: str) -> tuple[str, str] | None:
+    """(file, class name) of a class-based test's runner id (`file::Outer::Class::test`)."""
+    head = _PARAMS.sub("", rid).rsplit("::", 1)[0]
+    return (head.split("::", 1)[0], head.rsplit("::", 1)[1]) if "::" in head else None
+
+
 def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     """A test method also runs under every subclass of its class: pytest ids `path::Sub::name` for
     the subclasses that do not define `name` themselves."""
@@ -5740,10 +5881,19 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # selected (a test file's new helper comes before its new tests, which run it already) --
     # (function id or None for the file's top-level code, its file, whether anything imports it)
     unreached: list[tuple[str | None, str, bool]] = []
+    # methods of a test class recorded per test (_class_of_tests): its tests run them, so no folder
+    # fallback for them -- unless something outside the class calls them (their files, `called_out`:
+    # the fallback runs as before, the class's tests selected or not)
+    class_only: set[str] = set()
+    called_out: set[str] = set()
+    class_why: set[str] = set()  # the reasons it selects them by: they show no other function runs
 
     def finish() -> Selection:
         # Snapshot the selection before these fallbacks run, as one must not affect the next.
-        already_runs = {path: runs_tests_in(path, sel.tests) for _, path, _ in unreached}
+        # (not by a test class's tests alone, selected for a method of it: another function changed in
+        # its file may run elsewhere)
+        basis = [r for r, whys in sel.tests.items() if any(w not in class_why for w in whys)]
+        already_runs = {path: runs_tests_in(path, basis) for _, path, _ in unreached}
         # (a test file's own tests, or tests inherited into it: what makes its helpers run)
         directly_runs = {path for path in already_runs if runs_tests_in(path, own_test_ids.get(path, ()))}
         folded: set[str] = set()  # the folder fallback, once per file
@@ -5751,7 +5901,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if untested(path):  # no test runs it: flagged, its importers (if any) selected already
                 flag_untested(path, fid)
                 continue
-            if not already_runs[path] and not imported and path not in folded:
+            if fid in class_only:
+                pass
+            elif (not already_runs[path] or path in called_out) and not imported and path not in folded:
                 folded.add(path)
                 by_folder(path, _non_code_scope(path))
             # Imports and folder fallbacks select candidates without showing the helper runs.
@@ -6180,6 +6332,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     in_test_class = dict(graph.ro_query(
         "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true "
         "RETURN id, k.test_ids", {"ids": ids}).result_set)
+    # ... and one whose coverage is taken per test, its methods the tests: an edit to its other
+    # methods (setup, teardown, helpers) changes the tests of the class and of those extending it
+    class_tests = _class_of_tests(graph, [f for f in ids if f not in in_test_class and f not in covered])
     annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
                                     "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
                                                                   if x.path.endswith(CLASS_SOURCES)]))
@@ -6256,6 +6411,104 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # is in the diff too and selects its own tests. Flagged, not walked.
             sel.uncovered.append(fid)
             continue
+        if fid in class_tests:
+            # a method of a test class recorded per test (#1399): its class's tests run it, and those
+            # of the classes extending it -- not every test above its folder. Those no recording
+            # marked too (skipped, or none of their own lines ran), by the runner's list or by name.
+            ct = class_tests[fid]
+            files = sorted({f for f, _ in ct.keys})
+            rids = ct.rids + [r for r in _tests_in_files(graph, spans, files, listed, project)
+                              if _test_class_of(r) in ct.keys or r in files]  # (a whole file, by name)
+            why = f"{s.name} is a method of the test class {ct.name}"
+            class_why.add(why)
+            sel.add([r for r in dict.fromkeys(rids) if live(r)], why)
+            # a call the fast pass didn't resolve, outside those classes' methods (a module's
+            # function, a fixture), to it or to a method of theirs calling it -- in the classes'
+            # files, the files importing them (a conftest's fixture, a helper module), and the
+            # conftest.py files above them (comments and docstrings aside). A dynamic lookup there
+            # (getattr) may name anything; a file that can't be read, anything too.
+            homes = {f for f, _ in ct.keys} | {s.path} | ct.above | {f for f, _ in ct.unresolved}
+            importers = importing_files(homes) - homes
+            scan = homes | importers
+            for f in homes:
+                d = posixpath.dirname(f)
+                while True:
+                    scan.add(posixpath.join(d, "conftest.py") if d else "conftest.py")
+                    if not d:
+                        break
+                    d = posixpath.dirname(d)
+            scan_lines: dict[str, list[str]] = {}
+            skips: dict[str, set[int]] = {}
+            unread = False
+            for f in sorted(scan):
+                t = _read(source_root, f)
+                if t is None:
+                    unread = unread or f in homes or f in modules  # (no such conftest.py)
+                    continue
+                scan_lines[f], skips[f] = t.splitlines(), set(inert_lines(f, t) or ())
+            mine = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.members]
+            above = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.inherited]
+
+            def plain_bases(f: str) -> set[str]:
+                import ast
+                try:
+                    return _plain_bases(ast.parse("\n".join(scan_lines[f])))
+                except (SyntaxError, ValueError):
+                    return set()
+
+            def calls(body: str, names: set[str]) -> bool:
+                """A use of one of `names` (a call, an attribute, an alias, quoted) -- not its own `def`."""
+                return any(re.search(rf"(?<!def )(?<!\w){re.escape(n)}(?!\w)", body) for n in names)
+
+            def on_self(body: str, names: set[str]) -> bool:
+                return any(re.search(rf"\b(?:self|cls)\.{re.escape(n)}(?!\w)", body) for n in names)
+
+            def body(x) -> str:
+                return "\n".join(ln for n, ln in enumerate(scan_lines[x.path][x.lo - 1:x.hi], x.lo) if n not in skips[x.path])
+
+            dynamic = re.compile(r"\b(?:getattr|methodcaller|attrgetter|vars|getmembers)\s*\(|__dict__\s*\[")
+            # by name too, through the classes' own methods (in any of those files): one using it (a
+            # call no pass resolved), or looking a name up, passes it on to whatever calls it. A method
+            # of a class they extend passes it on when it calls it on itself (a template method);
+            # naming it otherwise (`TestX().helper()`), it runs it for its other subclasses too.
+            names, grew, outside = set(ct.names), True, ct.outside or unread
+            # a base no pass resolved (a mixin from elsewhere) may call it on itself, unseen -- but
+            # `object` and unittest's test cases, when the module binds the name to nothing else
+            for f, b in ct.unresolved:
+                outside = outside or f not in scan_lines or b.replace(" ", "") not in plain_bases(f)
+            while grew and not outside:
+                grew = False
+                for x in mine + above:
+                    short = x.name.rsplit(".", 1)[-1]
+                    b = body(x)
+                    if x.id in ct.inherited and calls(re.sub(  # a use of it other than on itself
+                            r"\b(?:self|cls)\.(?:" + "|".join(map(re.escape, sorted(names))) + r")(?!\w)", "_", b), names):
+                        outside = True
+                        break
+                    if short in names:
+                        continue
+                    if (on_self(b, names) if x.id in ct.inherited else calls(b, names)) or dynamic.search(b):
+                        names.add(short)
+                        grew = True
+            # a special method (`__call__`, `__eq__`) runs with no name written at all
+            outside = outside or any(n.startswith("__") and n.endswith("__") for n in names)
+            for f in sorted(scan_lines):
+                if outside:
+                    break
+                inside = [(x.lo, x.hi) for x in mine + above if x.path == f]
+                rest = "\n".join(ln for n, ln in enumerate(scan_lines[f], 1)
+                                 if n not in skips[f] and not any(lo <= n <= hi for lo, hi in inside))
+                outside = calls(rest, names) or bool(dynamic.search(rest))
+                # a fixture handing out an instance (made there, or by a module it imports): its
+                # consumers needn't import anything
+                outside = outside or (posixpath.basename(f) == "conftest.py" and f not in homes
+                                      and (f in importers or calls(rest, {n for _, n in ct.keys})))
+            # what reaches it otherwise still selects (its callers, its file's importers: a call the
+            # fast pass didn't resolve); called from outside, the folder fallback too
+            if outside:
+                called_out.add(s.path)
+            else:
+                class_only.add(fid)
         # new code, or code in a file no test was ever seen to run a line of: that file was most
         # likely outside what the coverage measured (a helper running in the test runner's own
         # process, while the run recorded the application's) -- so its callers say who runs it
