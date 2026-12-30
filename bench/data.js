@@ -1,257 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798637761441,
+  "lastUpdate": 1798642868670,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "34807727+Naseem77@users.noreply.github.com",
-            "name": "Naseem Ali",
-            "username": "Naseem77"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "0d677720698dd7aa4f2c362cd07f10f2e2c9f155",
-          "message": "fix(ask): don't answer for a project named in passing (#957)\n\n* ask: use names in the question to narrow an ambiguous subject\n\n\"who calls delete_if_exists (oslo.utils fileutils)\" answered for the\noslo.utils Project (\"no callers\"). Other names now narrow the function's\ncandidates, and a Project/Module hint never wins over an ambiguous callable.\n\n* ask: pick the subject the same way wherever the hint sits\n\nReview found three gaps in the narrowing:\n- A Project hint that came first (\"in oslo.utils, who calls delete_if_exists\")\n  or in backticks still won, because the guard only fired after an earlier\n  ambiguous candidate. All candidates are now resolved first; a container\n  (Project/Module/Package/File) is never the subject while the question also\n  names a callable.\n- \"excluding nova\", \"outside nova\" and \"oslo.utils or nova\" narrowed to one\n  function. A question with a negation or \"or\" no longer narrows.\n- Qualifiers matched node ids, so a parameter name (\"request\") or a kind word\n  (\"method\") picked a symbol. Only qualified names and file paths are searched,\n  and domain words are skipped.\n\n* Add a CHANGELOG entry\n\n* ask: narrow only on named places, and keep a module subject\n\nRe-review found the previous rules too loose and too broad:\n- Any word that resolved to a function made a module subject skip, so\n  \"show usage of oslo_utils.fileutils\" answered for nova.cmd.usage. A\n  container is now passed over only when it is a hint: it places one of a\n  callable candidate's symbols, or the callable is written as code.\n- The negation list missed \"apart from\", \"ignoring\", \"and\". It is longer\n  now, and two qualifiers that point at different symbols cancel out.\n- Any word narrowed by substring (\"file\" picked fileutils). A plain word\n  qualifies only after in/from/under or inside parentheses, and qualifiers\n  match whole segments of the qualified name or path.\n- The kind-word test didn't guard the id exclusion; it now uses `func`.\n\nEach rule is pinned: switching any of them off fails at least one test.\n\n* ask: don't narrow on a place that names nothing; keep path endpoints\n\nSecond re-review found:\n- A place that matched none of the candidates was skipped, so in\n  \"(oslo utils)\" or \"(oslo-utils)\" the word `utils` alone picked nova's\n  function. A place that matches nothing now stops narrowing.\n- In a path question a code-like function made the module endpoint count as\n  a hint, so \"path from fetch_image to oslo_utils.fileutils\" lost its second\n  end. In path questions a container is skipped only when it places the\n  function.\n- \"who calls X from nova\" asks for callers in nova; `from` is no longer a\n  place cue.\n- Negations were checked across the whole question (\"not counting tests\"\n  turned narrowing off). They now count only within three words before a\n  place that matches a candidate.\n- The `_places` branch of the container check had no test; it now does\n  (\"who calls save in nova.objects.instance\").\n\n* ask: catch 'not in X', keep path ends, narrow on ::/#/\\\\ names\n\nReview follow-up.\n\n- 'who calls delete_if_exists not in nova' narrowed to nova's function:\n  the exclusion check wanted the excluding word right before the place.\n  It now also skips place and article words in between ('not in',\n  'except in', 'excluding anything in').\n- 'path from fetch_image to images' dropped the images module as a hint,\n  because fetch_image lives there. In a path question a container is now\n  a hint only when the question marks it as a place ('in X', '(X)').\n- Places only matched '.'- and '/'-separated segments, so C++/Rust\n  ('geo::detail::area'), Java ('Cls#m') and PHP ('Ns\\\\f') names never\n  narrowed. '::', ':', '#' and '\\\\' now separate segments too.\n- A Namespace is a container like a Module: named in passing it is not\n  the subject.\n- A node id in the question is no longer taken as a place, so it can't\n  stop the narrowing.\n\n* ask: treat a Rust Crate as a container, tighten two tests\n\nReview follow-up. A Crate named in passing could still become the\nsubject and answer 'no callers'; it is now a container like a Module\nor Namespace. The excluded-place test now requires the two-candidate\nlist, and the path test rejects a 'no path' answer and checks both\nends appear.\n\n* ask: hint only by place, never on an excluded or 'from' name\n\nReview follow-up.\n\n- A container was skipped whenever another candidate was written as\n  code, so 'show usage of `oslo_utils.fileutils` for fetch_image' and\n  'what does `geo` call, not `area`?' lost their subject. A container\n  is now a hint only when it places a callable the question names, or\n  the question writes it as a place ('in X', '(X)'). Excluded callables\n  are never hint evidence.\n- 'who calls delete_if_exists from nova.utils' narrowed to nova's\n  function, though 'from' says where the callers sit. A name that only\n  follows 'from' no longer narrows.\n- 'in images.py' cued 'images' as a place, dropping that module as a\n  path end. A place cue now needs the whole name.\n\n* ask: a quoted or bracketed name after 'from' is still where callers sit\n\nReview follow-up. 'who calls delete_if_exists from `nova.utils`' (or\n'(nova.utils)', or quoted) narrowed to nova's function, because the\n'from' check wanted the name right after the word. It now allows a\nquote, backtick or bracket in between. The namespace test now checks\nthe exact 'callees of geo' heading.\n\n* ask: a plain word a module holds doesn't make the module a hint\n\nReview follow-up. 'show usage of oslo_utils.fileutils' answered for\nfileutils.usage(), because the module held a function named after the\nquestion's verb, so it read as a hint about that function. Without a\nplace cue ('in X', '(X)'), a container is now a hint only for a callable\nwritten as code. 'who calls usage in oslo_utils.fileutils' still\nanswers for the function.\n\n* ask: ignore words inside node ids, accept quoted places, keep path ends\n\nReview follow-up.\n\n- 'from nova.utils, see python://nova.utils/...' narrowed, because\n  nova.utils inside the id didn't follow 'from'. Place scans now blank\n  out written-out node ids first.\n- 'who calls usage in `oslo_utils.fileutils`' answered for the module:\n  the place cue didn't allow an opening backtick. A quote, backtick or\n  bracket after in/under/inside/within is accepted now.\n- 'path from fetch_image in images to images' dropped the images end,\n  because one mention was a place. In a path question a container is a\n  hint only when every mention of it is a place.\n\nOne _cued() helper now does the place-cue check for both qualifiers and\ncontainers.\n\n* ask: mask node ids in the exclusion scan, let a path end narrow by place\n\nReview follow-up.\n\n- An excluding word inside a node id ('python://not/oslo.utils/...')\n  vetoed a real 'in oslo.utils'. The exclusion scan now blanks ids first,\n  like the other place scans.\n- 'path from fetch_image to delete_if_exists in oslo.utils' never\n  narrowed delete_if_exists: fetch_image, code-like, counted as a place\n  that matched neither hit. A code-like name that isn't written as a\n  place and places none of the hits is now skipped.\n\n* ask: an excluded or alternative name still blocks narrowing when it matches nothing\n\n* ask: treat C# Solution and Oracle Schema as containers, not subjects\n\n* ask: don't narrow a capped name lookup; Oracle Database is a container\n\nfind_symbol returns at most 50 rows, so with a common name one match for the place among them\ndoesn't prove it is the only one: narrowing could answer for the wrong symbol. A lookup that\nfilled its cap now keeps the list of candidates. An Oracle Database (it holds Schemas, no CALLS\nedges) is passed over as a subject the same way as Schema.\n\n* Move the CHANGELOG entry to its own spot in Fixed\n\nEvery open PR added its entry at the top of the Fixed list, so merging any one of them made\nthe others conflict there. A separate insertion point merges cleanly in any order.\n\n* ask: never answer for a capped lookup; a type named as a place is a place\n\n- A lookup that filled its 50-row cap was still answered for when preferring callables left one\n  hit among the rows returned; another same-named callable may be past the cap. Such a lookup now\n  gets the candidate list, headed \"matches at least 50 symbols\".\n- \"who calls save in Store\" answered for the Store class (no callers): a type holds methods and\n  has no CALLS edges of its own, so Class/Interface/Struct/Trait/Enum/Record/Protocol/Object join\n  the containers, and Store narrows save to Store.save.\n\n* ask: a Union is a container too; the cap test checks it covers its case\n\n- A C++ union holds methods, like a struct: added to the containers, with a case in the\n  container test.\n- find_symbol's LIMIT has no ORDER BY, so the capped-lookup test now asserts the function is\n  among the rows returned; otherwise it could pass without exercising the fix.\n\n---------\n\nCo-authored-by: Gal Shubeli <galshubeli93@gmail.com>",
-          "timestamp": "2026-12-09T14:06:25+02:00",
-          "tree_id": "7c540de3a0c324ba627b203e5d4484d681f3843d",
-          "url": "https://github.com/FalkorDB/Auryn/commit/0d677720698dd7aa4f2c362cd07f10f2e2c9f155"
-        },
-        "date": 1796818128944,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "Deep pass (SCIP) — DB read queries",
-            "value": 164,
-            "unit": "queries"
-          },
-          {
-            "name": "Deep pass (SCIP) — DB records read",
-            "value": 16229,
-            "unit": "records"
-          },
-          {
-            "name": "Deep pass (SCIP) — DB items written",
-            "value": 713,
-            "unit": "items"
-          },
-          {
-            "name": "Deep pass (SCIP) — DB write queries",
-            "value": 70,
-            "unit": "queries"
-          },
-          {
-            "name": "Deep pass (SCIP) — CPU instructions",
-            "value": 2235535870,
-            "unit": "instr"
-          },
-          {
-            "name": "Deep pass (SCIP) — Python peak memory",
-            "value": 3793077,
-            "unit": "bytes"
-          },
-          {
-            "name": "Deep pass (SCIP) — Wall time (not gated)",
-            "value": 1.7204,
-            "unit": "s"
-          },
-          {
-            "name": "Embeddings — DB read queries",
-            "value": 36,
-            "unit": "queries"
-          },
-          {
-            "name": "Embeddings — DB records read",
-            "value": 7448,
-            "unit": "records"
-          },
-          {
-            "name": "Embeddings — DB items written",
-            "value": 1069,
-            "unit": "items"
-          },
-          {
-            "name": "Embeddings — DB write queries",
-            "value": 109,
-            "unit": "queries"
-          },
-          {
-            "name": "Embeddings — CPU instructions",
-            "value": 331360892,
-            "unit": "instr"
-          },
-          {
-            "name": "Embeddings — Python peak memory",
-            "value": 3000431,
-            "unit": "bytes"
-          },
-          {
-            "name": "Embeddings — Wall time (not gated)",
-            "value": 0.3772,
-            "unit": "s"
-          },
-          {
-            "name": "Cold ingest — DB read queries",
-            "value": 284,
-            "unit": "queries"
-          },
-          {
-            "name": "Cold ingest — DB records read",
-            "value": 24292,
-            "unit": "records"
-          },
-          {
-            "name": "Cold ingest — DB items written",
-            "value": 51116,
-            "unit": "items"
-          },
-          {
-            "name": "Cold ingest — DB write queries",
-            "value": 307,
-            "unit": "queries"
-          },
-          {
-            "name": "Cold ingest — CPU instructions",
-            "value": 6598182574,
-            "unit": "instr"
-          },
-          {
-            "name": "Cold ingest — Python peak memory",
-            "value": 23379639,
-            "unit": "bytes"
-          },
-          {
-            "name": "Cold ingest — Wall time (not gated)",
-            "value": 4.9343,
-            "unit": "s"
-          },
-          {
-            "name": "Agent queries (MCP) — Answer size",
-            "value": 116783,
-            "unit": "bytes"
-          },
-          {
-            "name": "Agent queries (MCP) — DB read queries",
-            "value": 172,
-            "unit": "queries"
-          },
-          {
-            "name": "Agent queries (MCP) — DB records read",
-            "value": 48554,
-            "unit": "records"
-          },
-          {
-            "name": "Agent queries (MCP) — DB items written",
-            "value": 0,
-            "unit": "items"
-          },
-          {
-            "name": "Agent queries (MCP) — DB write queries",
-            "value": 0,
-            "unit": "queries"
-          },
-          {
-            "name": "Agent queries (MCP) — CPU instructions",
-            "value": 499672786,
-            "unit": "instr"
-          },
-          {
-            "name": "Agent queries (MCP) — Python peak memory",
-            "value": 4159545,
-            "unit": "bytes"
-          },
-          {
-            "name": "Agent queries (MCP) — Wall time (not gated)",
-            "value": 0.5718,
-            "unit": "s"
-          },
-          {
-            "name": "One-commit resync — DB read queries",
-            "value": 191,
-            "unit": "queries"
-          },
-          {
-            "name": "One-commit resync — DB records read",
-            "value": 28242,
-            "unit": "records"
-          },
-          {
-            "name": "One-commit resync — DB items written",
-            "value": 72,
-            "unit": "items"
-          },
-          {
-            "name": "One-commit resync — DB write queries",
-            "value": 80,
-            "unit": "queries"
-          },
-          {
-            "name": "One-commit resync — CPU instructions",
-            "value": 1697784954,
-            "unit": "instr"
-          },
-          {
-            "name": "One-commit resync — Python peak memory",
-            "value": 3411918,
-            "unit": "bytes"
-          },
-          {
-            "name": "One-commit resync — Wall time (not gated)",
-            "value": 1.2483,
-            "unit": "s"
-          },
-          {
-            "name": "No-op resync — DB read queries",
-            "value": 29,
-            "unit": "queries"
-          },
-          {
-            "name": "No-op resync — DB records read",
-            "value": 47,
-            "unit": "records"
-          },
-          {
-            "name": "No-op resync — DB items written",
-            "value": 0,
-            "unit": "items"
-          },
-          {
-            "name": "No-op resync — DB write queries",
-            "value": 0,
-            "unit": "queries"
-          },
-          {
-            "name": "No-op resync — CPU instructions",
-            "value": 735655352,
-            "unit": "instr"
-          },
-          {
-            "name": "No-op resync — Python peak memory",
-            "value": 219306,
-            "unit": "bytes"
-          },
-          {
-            "name": "No-op resync — Wall time (not gated)",
-            "value": 0.1375,
-            "unit": "s"
-          },
-          {
-            "name": "Hook startup — CPU instructions",
-            "value": 981765129,
-            "unit": "instr"
-          },
-          {
-            "name": "Hook startup — Wall time (not gated)",
-            "value": 0.2523,
-            "unit": "s"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -103449,6 +103200,380 @@ window.BENCHMARK_DATA = {
           {
             "name": "TIA: tests-for per change — Wall time (not gated)",
             "value": 14.0494,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "732e29f45ea98fa60c6e02b2742037fd318d790e",
+          "message": "feat: docs layer -- Markdown docs in the graph, linked to the code they name (ADR 0009) (#985)\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-30T14:42:24Z",
+          "tree_id": "3773df04d7c0037622135b2ba8d0cffb94bd7eb7",
+          "url": "https://github.com/FalkorDB/Auryn/commit/732e29f45ea98fa60c6e02b2742037fd318d790e"
+        },
+        "date": 1798642865779,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16144,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 982,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 75,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2651341018,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3865396,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7483,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7212,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 342077053,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3137982,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.4553,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23170,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 52069,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 316,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 7800266898,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 26492075,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.4689,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 86138,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 226,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49849,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 542764861,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4322960,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6564,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 201,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28917,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 76,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 88,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 2015527916,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3627334,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.2837,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 27,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 845223249,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 200481,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0907,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 252704058,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.0641,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: coverage collect — DB read queries",
+            "value": 2806,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — DB records read",
+            "value": 2858886,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: coverage collect — DB items written",
+            "value": 25176,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: coverage collect — DB write queries",
+            "value": 32,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — CPU instructions",
+            "value": 5220092111,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Python peak memory",
+            "value": 14357347,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: coverage collect — Test-runner CPU instructions",
+            "value": 115806048398,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Tests run",
+            "value": 195,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: coverage collect — Wall time (not gated)",
+            "value": 56.8812,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB read queries",
+            "value": 241,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB records read",
+            "value": 15092,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB items written",
+            "value": 77238,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB write queries",
+            "value": 389,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — CPU instructions",
+            "value": 10747952323,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: ingest at a commit — Python peak memory",
+            "value": 25711719,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: ingest at a commit — Wall time (not gated)",
+            "value": 7.9349,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: tests-for per change — DB read queries",
+            "value": 2976,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — DB records read",
+            "value": 787769,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: tests-for per change — DB items written",
+            "value": 1861,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: tests-for per change — DB write queries",
+            "value": 886,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — CPU instructions",
+            "value": 22069554293,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: tests-for per change — Python peak memory",
+            "value": 51717365,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: tests-for per change — Failing tests not selected",
+            "value": 0,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Tests selected",
+            "value": 427,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Wall time (not gated)",
+            "value": 22.5965,
             "unit": "s"
           }
         ]
