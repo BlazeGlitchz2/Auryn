@@ -20,20 +20,26 @@ natural-language `ask` is added by AURYN_MCP_TOOLS=ask, and the graph-admin tool
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
+import inspect
 import logging
 import os
 import re
 import threading
 import time
-from typing import Any
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import git
 import pydantic_core
 from falkordb import FalkorDB
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from mcp.server.mcpserver.resolve import ListRoots, Resolve
+from mcp_types import CallToolResult, ListRootsResult, TextContent, ToolAnnotations
 from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
@@ -44,9 +50,11 @@ from auryn.core import ingest
 from auryn.core import lifecycle
 from auryn.core import remote_guard
 from auryn.core import usage
+from auryn.core.app_config import VALID_TRIGGERS, get_repo
 from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
 from auryn.core.graph_client import GraphWriter
-from auryn.core.project import resolve_project_root
+from auryn.core.project import default_graph_name, resolve_project_root
+from auryn.core.session_hook import graph_name_for
 from auryn.core.sync_lock import sync_lock
 
 logger = logging.getLogger(__name__)
@@ -72,6 +80,11 @@ _EMPTY_HINT = (
 _EMPTY_HINT_AGENT = (
     "this graph is empty -- build it with index_repository(path='.'), or pass graph=<name> to query "
     "another graph on this instance"
+)
+
+_NO_FOLDER = (
+    "no project folder is open in this session, so there is no current repository -- pass an absolute "
+    "`path` to index_repository, then that graph's name as graph=<name>"
 )
 
 _SNIPPET_CHARS = 280
@@ -120,7 +133,22 @@ def tool_profile(name: str | None = None) -> frozenset[str]:
     return TOOL_PROFILES[name]
 
 
-def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:
+def _open_folders(ctx: Context) -> ListRoots | None:
+    """Ask the client which folders the user has open (MCP roots); None from one that can't say."""
+    capabilities = ctx.client_capabilities
+    return ListRoots() if capabilities is not None and capabilities.roots is not None else None
+
+
+def _first_folder(roots: ListRootsResult | None) -> Path | None:
+    for root in roots.roots if roots is not None else []:
+        uri = urlsplit(str(root.uri))
+        if uri.scheme == "file" and (folder := Path(url2pathname(uri.path))).is_dir():
+            return folder.resolve()
+    return None
+
+
+def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None,
+                  follow_open_folder: bool = False, resync: str | None = None) -> MCPServer:
     """Builds the MCP server with a DEFAULT binding to `graph_name` on `client`.
 
     Graph selection is per-operation: every tool takes an optional `graph` argument naming the
@@ -132,10 +160,22 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     `embed` overrides the post-ingest embedding mode for this server's index/ingest tools (see
     ingest._maybe_embed). The CLI passes "inline" when the server was started against an explicit
     `--host` -- an ad-hoc connection the background embed daemon (which reconnects via the
-    *configured* backend) couldn't reach, so those ingests must embed inline."""
+    *configured* backend) couldn't reach, so those ingests must embed inline.
+
+    `follow_open_folder` is for a server its client starts outside any project (see
+    project.started_in_plugin_folder): every call asks the client for its open folder, and that folder,
+    not `graph_name` and the cwd, is the call's default graph and what a relative `path` is relative to.
+    Per call, since one server may answer sessions in several projects.
+
+    `resync` is the trigger for a repo this server indexes first (None: the install-time choice)."""
+    if resync is not None and resync not in VALID_TRIGGERS:
+        raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
+    first_resync = resync
     default_name = graph_name
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
-    state = {"name": default_name}  # the session default; use_graph mutates it
+    # the session default; use_graph mutates it (and `chosen`: it then wins over the open folder)
+    state: dict[str, Any] = {"name": default_name, "chosen": False}
+    open_folder: contextvars.ContextVar[Path | None] = contextvars.ContextVar("open_folder", default=None)
 
     server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
     exposed = tool_profile(tools)
@@ -153,11 +193,36 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             g = graphs[name] = client.select_graph(name)
         return g
 
+    def _default_graph() -> str:
+        """The graph a call without `graph` acts on."""
+        if not follow_open_folder or state["chosen"]:
+            return state["name"]
+        folder = open_folder.get()
+        if folder is None:
+            raise ValueError(_NO_FOLDER)
+        return graph_name_for(folder) or default_graph_name(folder)
+
+    def _current_graph() -> str:
+        """_default_graph, or the server's own when no folder is open: for a listing or the usage log."""
+        try:
+            return _default_graph()
+        except ValueError:
+            return state["name"]
+
+    def _local(path: str) -> str:
+        """`path` as the user means it: a relative one is relative to the open folder."""
+        if not follow_open_folder or Path(path).expanduser().is_absolute():
+            return path
+        folder = open_folder.get()
+        if folder is None:
+            raise ValueError(_NO_FOLDER)
+        return str(folder / path)
+
     def _read_graph(name: str | None) -> tuple[Any, str]:
         """The graph a READ acts on: the session default, or an explicit graph that must already
         exist -- an unknown name raises (a typo can't masquerade as an empty graph)."""
         if name is None:
-            name = state["name"]
+            name = _default_graph()
         elif name != state["name"] and name not in graphs and name not in set(client.list_graphs()):
             raise ValueError(f"no graph named {name!r} on this instance -- {graph_listing_hint}")
         return _handle(name), name
@@ -165,7 +230,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def _write_graph(name: str | None) -> tuple[Any, str]:
         """The graph a WRITE acts on. Unlike a read, an unknown name is allowed -- indexing into it
         CREATES it, so an agent can build an isolated graph without launching a separate server."""
-        name = name or state["name"]
+        name = name or _default_graph()
         return _handle(name), name
 
     def _cached_embedder():
@@ -350,6 +415,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 return fn  # hidden by the tool profile: defined, never registered/advertised
             @functools.wraps(fn)
             def wrapper(*args, **kwargs):
+                if follow_open_folder:
+                    open_folder.set(_first_folder(kwargs.pop("open_folders")))
                 start = time.monotonic()
                 status, error, result = "ok", None, None
                 try:
@@ -363,7 +430,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         # Match that full phrase, not a bare "empty key" -- a user-supplied symbol named
                         # "empty key" must still surface its real "no symbol" error, not this hint.
                         # Answer with the hint auryn_status gives, which names the recovery step.
-                        gname = kwargs.get("graph") or state["name"]
+                        gname = kwargs.get("graph") or _current_graph()
                         raise ToolError(f"{empty_hint} (graph {gname!r} holds no data)") from None
                     # Every message reaches the agent as a ToolError: since mcp 2.1 any other
                     # exception shows only "Error executing tool X", and Auryn's errors say how to
@@ -378,12 +445,20 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 finally:
                     payload = result.structured_content if isinstance(result, CallToolResult) else result
                     eff = payload["graph"] if isinstance(payload, dict) and isinstance(payload.get("graph"), str) else (
-                        kwargs.get("graph") or state["name"])
+                        kwargs.get("graph") or _current_graph())
                     usage.record_call(
                         graph=eff, tool=fn.__name__, op=op, status=status,
                         duration_ms=(time.monotonic() - start) * 1000, result=payload, error=error,
                     )
 
+            if follow_open_folder:
+                # One more parameter, which the SDK fills by asking the client and keeps out of the schema.
+                asked = Annotated[ListRootsResult | None, Resolve(_open_folders)]
+                signature = inspect.signature(fn, eval_str=True)  # the SDK reads a `__signature__` as it is
+                wrapper.__signature__ = signature.replace(parameters=[
+                    *signature.parameters.values(),
+                    inspect.Parameter("open_folders", inspect.Parameter.KEYWORD_ONLY, annotation=asked)])
+                wrapper.__annotations__ = {**fn.__annotations__, "open_folders": asked}
             return register(wrapper)
 
         return decorate
@@ -404,7 +479,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     @tool(read_only, "read")
     def list_graphs() -> dict[str, Any]:
         """Every graph on this instance with the repositories each holds; `current` is the session default. Co-locate related repos in one graph so cross-repo calls resolve."""
-        return gq.graphs_overview(client, current=state["name"])
+        return gq.graphs_overview(client, current=_current_graph())
 
     @tool(read_only, "read")
     def use_graph(name: str) -> dict[str, Any]:
@@ -413,19 +488,28 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(
                 f"no graph named {name!r} on this instance -- call list_graphs() to see what's available"
             )
-        state["name"] = name
+        state["name"], state["chosen"] = name, True
         return {"graph": name, "default": True, **gq.graph_status(_handle(name))}
 
     @tool(writes, "write")
     def index_repository(
-        path: str = ".", project_name: str | None = None, deep: str = "async", graph: str | None = None
+        path: str = ".", project_name: str | None = None, deep: str = "async", graph: str | None = None,
+        resync: str | None = None,
     ) -> dict[str, Any]:
-        """Build or update the graph for a LOCAL directory (`path`, default '.'); re-running applies only the delta. `graph=` adds a related repo to the same graph or isolates it under a new name. `deep`: 'async' (default), 'inline' or 'off'. Wires the install-time resync trigger (`resync`)."""
+        """Build or update the graph for a LOCAL directory (`path`, default '.'); re-running applies only the delta. `graph=` adds a related repo to the same graph or isolates it under a new name. `deep`: 'async' (default), 'inline' or 'off'. `resync` keeps the graph fresh afterwards: 'commit' adds git hooks to the repo, 'save' watches its files, 'manual' does neither; omitted = the repo's current choice, else the install-time one (normally 'commit')."""
+        if resync is not None and resync not in VALID_TRIGGERS:
+            raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
+        path = _local(path)
+        root = resolve_project_root(path)
+        if graph is None and follow_open_folder and open_folder.get() is None and not state["chosen"]:
+            graph = graph_name_for(root) or default_graph_name(root)
+        known = get_repo(str(root))  # a repo set up before keeps its trigger: a re-index is no new choice
+        trigger = resync or (known.trigger if known is not None else first_resync)
         g, gname = _write_graph(graph)
         # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
         # (core/sync_lock.py).
         with contextlib.ExitStack() as turn:
-            turn.enter_context(sync_lock(resolve_project_root(path), queue_one=False))
+            turn.enter_context(sync_lock(root, queue_one=False))
             others = ingest.deep_threads()  # other repos' background deep passes, still running
             # An ad-hoc (`--host`) server connection is one a detached daemon may not match (embed is
             # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
@@ -447,9 +531,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # inline on an ad-hoc --host, no longer blocks this repo's queued resyncs.
         ingest.embed_after_ingest(writer, _deep, embed)
         # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook
-        # setup the CLI does -- honours the install-time [resync].trigger choice.
-        resync = lifecycle.wire_trigger(str(resolve_project_root(path)), gname, project_name)
-        return {"graph": gname, "resync": resync, **report.to_dict()}
+        # setup the CLI does.
+        wired = lifecycle.wire_trigger(str(root), gname, project_name, trigger)
+        return {"graph": gname, "resync": wired, **report.to_dict()}
 
     @tool(writes, "write")
     def ingest_repository(
@@ -457,6 +541,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         deep: str = "async", graph: str | None = None
     ) -> dict[str, Any]:
         """Like `index_repository` but clones a git `repo_uri` first (`ref` picks a branch/tag/commit); `deep` works the same. Only a local path gets commit/save resync."""
+        if (folder := open_folder.get()) is not None and (folder / repo_uri).is_dir():
+            repo_uri = str(folder / repo_uri)  # a local checkout, relative to the open folder
         g, gname = _write_graph(graph)
         _deep = "inline" if deep == "async" and embed == "inline" else deep  # ad-hoc -> daemon can't reach
         try:
@@ -658,7 +744,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, gname = _read_graph(graph)
         repo = sides = None
         if diff is None:
-            repo = str(resolve_project_root())
+            repo = str(resolve_project_root(_local(".") if follow_open_folder else None))
             try:
                 repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
                 diff = impact_mod.git_diff(repo, base, head)
@@ -690,13 +776,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         describe the SAME tree: when `graph` is omitted it is resolved from `path` (not the session
         default), so scanning another repo's `path` can't silently match it against this repo's graph.
         Network + disk read; nothing is written to the graph."""
-        from auryn.core.app_config import get_repo
         from auryn.core.osv import query_vulns
         from auryn.core.project import repo_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
-        root = str(resolve_project_root(path))
+        root = str(resolve_project_root(_local(path)))
         if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
             graph = repo_graph_name(get_repo(root), root)
         g, gname = _read_graph(graph)
