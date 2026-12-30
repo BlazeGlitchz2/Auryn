@@ -146,12 +146,15 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@73802441b60f94bba402fc6da5930df55cd0af6a  # v1.14.1
+        uses: FalkorDB/auryn-test-impact@08a161a17f3c18303771403d185eb41caa44b826  # v1.16.6
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.14.0  # bumped deliberately, with the plugin's pin
+          auryn-version: 1.15.5  # bumped deliberately, with the plugin's pin
+          # a push to main changing only CI, lockfiles or manifests (no code needing every test)
+          # re-records the tests the rest of it selects; the scheduled run records every test
+          full-recording: code
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
           telemetry: dashboard   # opt-in (beta): the selection's numbers, never source or names
@@ -394,3 +397,23 @@ jobs:
         run: |
           echo "select-tests: $SELECT, run-tests: $RUN"
           [ "$SELECT" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }
+
+  # Telemetry (opt-in, beta): the run's test-job times, after every test job, so the dashboard measures
+  # the CI time saved from the jobs as they ran (https://tia-telemetry.falkordb.com). It lists this run
+  # attempt's jobs with GitHub's API and sends only the test jobs' families, split, times and
+  # conclusions, never a test name. It never fails the run: no permission or an API failure sends nothing.
+  report-job-times:
+    needs: [test-impact, run-tests, coverage-upload, selected-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read     # list this run's jobs
+      id-token: write   # telemetry: an OIDC token proves the repository and run
+    steps:
+      - uses: FalkorDB/auryn-test-impact/report@08a161a17f3c18303771403d185eb41caa44b826  # v1.16.6
+        continue-on-error: true
+        with:
+          telemetry: dashboard
+          telemetry-public: true
+          test-jobs: '^(select-tests|selected-tests|run-tests|coverage-upload)'

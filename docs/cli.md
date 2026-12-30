@@ -669,9 +669,28 @@ those of a test, or a plain module-level function, that a change only inserts in
 a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
 nor rebinds the module's own names; a plain function also needs a new test beside it or a header that
 can't fail. The new test is selected), and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository; a Python file
-the coverage measured that no test ran a line of -- a script nothing imports -- is code no test runs,
-listed in `uncovered`, and selects only the tests that import it or whose files name it), and every
+folder of a changed config/data file (every test for one at the top of the repository; a file the
+coverage measured that no test ran a line of is code no test runs, listed in `uncovered`, and selects
+only the tests that import it or whose files name it: a Python script nothing imports, or a file every
+test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has with every count 0. So
+does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
+a line under, instead of the folder above it. A changed constant there also selects the tests running
+code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
+which a test was skipped or wrote no report, or one of only part of the suite or its runners, tells no
+file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
+last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
+line of); a file no report has at all (not built with coverage) still widens to the folders above it.
+The coverage is that of the build and platform it was recorded on: code only another feature set or
+architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
+each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
+pipeline's definition -- `.github/workflows/**`, a local action (`.github/actions/**`), `.gitlab-ci.yml`,
+CircleCI, Azure Pipelines, Buildkite, Travis, AppVeyor, Bitbucket, a `Jenkinsfile`, ... -- runs every
+test, since it can change the environment they run in (the Python version, environment variables,
+install steps): `--json` lists it in `ci_workflow` and `run_all_reason` says so; a CI service's other
+config -- `.github/dependabot.yml`, `codecov.yml`, a labeler's -- selects only the tests whose files, or
+the code they run, name it, even beside code the tests run, such as `.github/scripts`), and for a Python module whose changed code runs at import
+and has no function a test runs (dataclasses, constants) the tests importing it and the tests running
+the code of the files that import it or use what it defines (every test when no file does), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
@@ -684,7 +703,17 @@ for `test_x[1]`), with the time of all its cases. A test never timed is absent. 
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
-the empty output as "no tests". In a graph shared by several
+the empty output as "no tests". `run_all_code` in `--json` lists those of them that may change which functions a test runs: code the
+graph holds, a file with a reason (`uv.lock (its code runs once per process)`), a dependency
+file when any of the repository's code runs once per process or is shared setup, the coverage's commit
+missing, `(.auryn/tests.toml couldn't be read)` (no complete selection then), and any file the code may
+read (a root `settings.json`). The rest only change how the suite runs: CI and deployment configuration
+(`.github/`, `.gitlab-ci.yml`, `codecov.yml`), lockfiles and requirements files, plugin manifests
+(not a package manifest such as `pyproject.toml` or `package.json`: its entry points and settings
+can change what runs). When those are all there is, a coverage recording can keep the coverage of the tests they
+don't otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still
+the complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`
+and the suite's `known_tests`, counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
@@ -698,6 +727,25 @@ functions the graph has that no test runs is reported, with a note on stderr.
 
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.
+
+The coverage is of the commit it was recorded at. When that isn't the base (the base branch moved on
+while its coverage was still being recorded), the change is counted from the coverage's commit by
+default, so the base branch's changes since count too: a lockfile or a workflow another pull request
+changed runs every test. `--own-changes` (with `--base`/`--head` or `--merge-base`) counts only
+base..head, and runs every test the changes between the coverage's commit and the base select too:
+from the first function a test enters that those changes touched, its run may reach this change by any
+route (a dispatch table, a `getattr`) that no call edge or name shows, so none of them is left out. Only
+their lockfiles and workflows no longer run every test. Code the base branch removed selects nothing.
+When the coverage's commit is newer than the base (not an ancestor of it: a re-run of an old merge, a
+branch checked out from before the recording), the graph also lacks what only the older code ran: the
+tests that ran any code of the files the change touches run too, and every test runs when the change
+touches code no recorded test runs, when the code under test has code no recorded test runs (what main
+removed since: its tests' recordings lost it), or when the graph isn't known to hold the code under test. A
+shallow clone can't show the ancestry, so the coverage counts as newer there; `--coverage-ancestor`
+says the caller checked (the GitHub Action does, through GitHub's API). Every test runs too when
+the change touches code no recorded test runs and the base's code changed since the coverage's commit
+by changes that select no test. `--json` reports it as `coverage_commit_lag`:
+the coverage's commit and how many tests those changes selected (`left_out` is always 0).
 
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
 library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
@@ -733,8 +781,11 @@ fixture, code every case runs or code outside any function (a module runs once, 
 `known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
 its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
 case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
-here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
-error or a failing test still fails. The ids never reach a command line, so thousands of them are
+here (their modules skipped at import, or outside the paths pytest was given), exit code 5 ("no
+tests collected") becomes 0; a collection error or a failing test still fails. A selection that
+doesn't fit the checkout never passes that way: when a selected Python test file doesn't exist
+here (a container built from a subfolder, no `.git` above it), pytest runs every test; when a selected file is
+collected but none of its tests matches, all of that file runs. The ids never reach a command line, so thousands of them are
 fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:
 the plugin narrows what they collect. `$AURYN_TESTS_FILE` points it at another list; a missing list
 is an error (exit 4). When every test must run (exit 3) the lists are empty. The
