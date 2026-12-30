@@ -331,8 +331,14 @@ class GitRepoCache:
             check=False,
         )
         sha = run.stdout.strip()
-        if run.returncode != 0 or not sha:
+        stderr = run.stderr.strip()
+        if (run.returncode == 0 and not sha) or (
+            run.returncode == 1 and (not stderr or "expected commit type" in stderr)
+        ):
             raise UnknownRefError(f"{target!r} does not match any branch, tag, or commit in this repository")
+        if run.returncode != 0:
+            detail = stderr or f"exit status {run.returncode}"
+            raise RuntimeError(f"git rev-parse failed for {target!r}: {detail}")
         return sha
 
     def list_refs(self) -> dict:
@@ -361,7 +367,7 @@ class GitRepoCache:
                 raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
             strip = f"{ref_prefix}/"
             items: list[tuple[int, str]] = []
-            for line in run.stdout.splitlines():
+            for line in run.stdout.split("\n"):
                 if not line:
                     continue
                 refname, peeled, direct = line.split("\t", 2)
