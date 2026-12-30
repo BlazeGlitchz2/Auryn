@@ -12,7 +12,7 @@ from mcp_types import ListRootsResult, Root
 
 from auryn.core.app_config import get_repo
 from auryn.core.project import default_graph_name, started_in_plugin_folder
-from auryn.mcp.server import create_server
+from auryn.mcp.server import _uri_path, create_server
 
 
 @pytest.fixture(autouse=True)
@@ -91,6 +91,21 @@ def test_use_graph_wins_over_the_open_folder(falkordb_connection, graph, repos):
     _call(server, "index_repository", {"deep": "off", "graph": graph.name}, repos["one repo"])
     _call(server, "use_graph", {"name": graph.name}, root)
     assert _call(server, "auryn_status", {}, root).structured_content["graph"] == graph.name
+    # ... for that folder only: the server may be serving other projects too
+    other = _call(server, "index_repository", {"deep": "off"}, repos["one repo"]).structured_content
+    assert other["graph"] == graph.name  # registered there above
+    fresh = root.parent / "fresh"
+    fresh.mkdir()
+    assert _call(server, "auryn_status", {}, fresh).structured_content["graph"] == default_graph_name(fresh)
+
+
+def test_an_open_subfolder_indexed_into_a_named_graph_keeps_it(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph)
+    part = repos["two"] / "part"
+    part.mkdir()
+    (part / "a.py").write_text("def a():\n    return 1\n")
+    _call(server, "index_repository", {"deep": "off", "graph": graph.name}, part)
+    assert _call(server, "auryn_status", {}, part).structured_content["graph"] == graph.name
 
 
 def test_with_no_open_folder_it_asks_for_a_path_and_never_indexes_the_plugin(falkordb_connection, graph, repos):
@@ -159,3 +174,22 @@ def test_an_unknown_resync_is_refused_before_indexing(falkordb_connection, graph
     refused = _call(_follower(falkordb_connection, graph), "index_repository", {"resync": "never"}, root)
     assert refused.is_error and "resync" in refused.content[0].text
     assert get_repo(str(root)) is None
+
+
+def test_ingest_repository_of_the_open_checkout_adds_no_hooks_either(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    root = repos["two"]
+    git.Repo(root).git.add(A=True)
+    git.Repo(root).git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+    done = _call(server, "ingest_repository", {"repo_uri": ".", "deep": "off"}, root)
+    assert not done.is_error, done.content
+    assert done.structured_content["resync"]["trigger"] == "manual"
+    assert _hooks(root) == []
+
+
+@pytest.mark.parametrize("os_name, host, asked", [
+    ("posix", "", "/share/project"), ("posix", "localhost", "/share/project"), ("posix", "fileserver", None),
+    ("nt", "", "/share/project"), ("nt", "fileserver", "//fileserver/share/project")])
+def test_a_network_folder_keeps_its_host(os_name, host, asked):
+    assert _uri_path(f"file://{host}/share/project", os_name) == asked
+    assert _uri_path("https://example.com/share/project", os_name) is None

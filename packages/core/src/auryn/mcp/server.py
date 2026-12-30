@@ -53,7 +53,7 @@ from auryn.core import usage
 from auryn.core.app_config import VALID_TRIGGERS, get_repo
 from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
 from auryn.core.graph_client import GraphWriter
-from auryn.core.project import default_graph_name, resolve_project_root
+from auryn.core.project import default_graph_name, repo_graph_name, resolve_project_root
 from auryn.core.session_hook import graph_name_for
 from auryn.core.sync_lock import sync_lock
 
@@ -133,6 +133,17 @@ def tool_profile(name: str | None = None) -> frozenset[str]:
     return TOOL_PROFILES[name]
 
 
+def _uri_path(uri: str, os_name: str = os.name) -> str | None:
+    """The local path of a `file://` URI, or None. A host is a Windows network share's (`\\\\host\\share`);
+    elsewhere another machine's folder has no local path."""
+    parts = urlsplit(uri)
+    if parts.scheme != "file":
+        return None
+    if parts.netloc in ("", "localhost"):
+        return url2pathname(parts.path)
+    return url2pathname(f"//{parts.netloc}{parts.path}") if os_name == "nt" else None
+
+
 def _open_folders(ctx: Context) -> ListRoots | None:
     """Ask the client which folders the user has open (MCP roots); None from one that can't say."""
     capabilities = ctx.client_capabilities
@@ -141,9 +152,8 @@ def _open_folders(ctx: Context) -> ListRoots | None:
 
 def _first_folder(roots: ListRootsResult | None) -> Path | None:
     for root in roots.roots if roots is not None else []:
-        uri = urlsplit(str(root.uri))
-        if uri.scheme == "file" and (folder := Path(url2pathname(uri.path))).is_dir():
-            return folder.resolve()
+        if (path := _uri_path(str(root.uri))) is not None and Path(path).is_dir():
+            return Path(path).resolve()
     return None
 
 
@@ -170,11 +180,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     `resync` is the trigger for a repo this server indexes first (None: the install-time choice)."""
     if resync is not None and resync not in VALID_TRIGGERS:
         raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
-    first_resync = resync
     default_name = graph_name
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
-    # the session default; use_graph mutates it (and `chosen`: it then wins over the open folder)
-    state: dict[str, Any] = {"name": default_name, "chosen": False}
+    state: dict[str, Any] = {"name": default_name}  # the session default; use_graph mutates it
+    chosen: dict[Path | None, str] = {}  # with follow_open_folder: what use_graph chose, per open folder
     open_folder: contextvars.ContextVar[Path | None] = contextvars.ContextVar("open_folder", default=None)
 
     server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
@@ -195,12 +204,27 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     def _default_graph() -> str:
         """The graph a call without `graph` acts on."""
-        if not follow_open_folder or state["chosen"]:
+        if not follow_open_folder:
             return state["name"]
         folder = open_folder.get()
+        if folder in chosen:
+            return chosen[folder]
         if folder is None:
             raise ValueError(_NO_FOLDER)
+        return _folder_graph(folder)
+
+    def _folder_graph(folder: Path) -> str:
+        """The graph of a folder: the one it was indexed into itself, else its checkout's, else its own."""
+        registered = get_repo(str(folder))
+        if registered is not None:
+            return repo_graph_name(registered, folder)
         return graph_name_for(folder) or default_graph_name(folder)
+
+    def _trigger(root: Path, asked: str | None = None) -> str | None:
+        """The resync trigger to set up for `root` (None: the install-time choice). A repo set up before
+        keeps its own: a re-index is no new choice."""
+        known = get_repo(str(root))
+        return asked or (known.trigger if known is not None else resync)
 
     def _current_graph() -> str:
         """_default_graph, or the server's own when no folder is open: for a listing or the usage log."""
@@ -488,7 +512,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(
                 f"no graph named {name!r} on this instance -- call list_graphs() to see what's available"
             )
-        state["name"], state["chosen"] = name, True
+        if follow_open_folder:
+            chosen[open_folder.get()] = name
+        else:
+            state["name"] = name
         return {"graph": name, "default": True, **gq.graph_status(_handle(name))}
 
     @tool(writes, "write")
@@ -501,10 +528,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
         path = _local(path)
         root = resolve_project_root(path)
-        if graph is None and follow_open_folder and open_folder.get() is None and not state["chosen"]:
-            graph = graph_name_for(root) or default_graph_name(root)
-        known = get_repo(str(root))  # a repo set up before keeps its trigger: a re-index is no new choice
-        trigger = resync or (known.trigger if known is not None else first_resync)
+        if graph is None and follow_open_folder and open_folder.get() is None and None not in chosen:
+            graph = _folder_graph(root)
+        trigger = _trigger(root, resync)
         g, gname = _write_graph(graph)
         # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
         # (core/sync_lock.py).
@@ -554,9 +580,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(f"couldn't access git repository {repo_uri!r}: {e}") from e
         # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
         # a remote clone-to-cache has no working tree to attach hooks/watcher to.
-        local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-        resync = lifecycle.wire_trigger(local_dir, gname, report.project_name)  # the name the graph holds
-        return {"graph": gname, "resync": resync, **report.to_dict()}
+        local = resolve_project_root(repo_uri) if hooks.is_git_repo(repo_uri) else None
+        wired = lifecycle.wire_trigger(local, gname, report.project_name,  # the name the graph holds
+                                       _trigger(local) if local is not None else None)
+        return {"graph": gname, "resync": wired, **report.to_dict()}
 
     # -- lookup --------------------------------------------------------------------
 
@@ -777,7 +804,6 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         default), so scanning another repo's `path` can't silently match it against this repo's graph.
         Network + disk read; nothing is written to the graph."""
         from auryn.core.osv import query_vulns
-        from auryn.core.project import repo_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
