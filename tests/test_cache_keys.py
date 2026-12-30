@@ -29,8 +29,8 @@ def test_a_commit_or_a_metadata_edit_rebuilds(folder):
 def test_an_edit_to_any_shipped_file_rebuilds(folder):
     watched = {p for key in _keys(folder) if "file" in key for p in folder.glob(key["file"])}
     # Not what git ignores: `__pycache__`, and the C# extractor's local `bin/` and `obj/`, never ship.
-    listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src"], cwd=folder,
-                            check=True, capture_output=True, text=True, encoding="utf-8").stdout.splitlines()
+    listed = subprocess.run(["git", "ls-files", "-coz", "--exclude-standard", "src"], cwd=folder,
+                            check=True, capture_output=True, text=True, encoding="utf-8").stdout.split("\0")
     shipped = {folder / name for name in listed if (folder / name).is_file()}
     assert shipped
     missing = sorted(str(p.relative_to(folder)) for p in shipped - watched)
