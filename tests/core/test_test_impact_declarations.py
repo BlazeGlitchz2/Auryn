@@ -26,7 +26,8 @@ from auryn.core.graph_client import GraphWriter
 
 RUST = {
     "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\npub mod typed;\n",
+    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\npub mod typed;\n"
+                 "pub mod consts;\npub mod consts2;\npub mod facade;\npub mod reader;\n",
     "src/pool.rs": textwrap.dedent("""\
         use std::io::Read;
         use std::sync::Mutex;
@@ -94,6 +95,11 @@ RUST = {
             w.count
         }
         """),
+    # a glob re-export: the code reading through it names nothing it declares
+    "src/consts.rs": "pub const LIMIT: u8 = 3;\n",
+    "src/consts2.rs": "pub const LIMIT: u8 = 4;\n",
+    "src/facade.rs": "pub use crate::consts::*;\n",
+    "src/reader.rs": "pub fn limit() -> u8 {\n    let l = crate::facade::LIMIT;\n    l + 1\n}\n",
     # a type alias over two lines: the code naming it names what it stands for
     "src/typed.rs": "pub type Wrapped =\n    crate::pool::Workers;\n",
     # a `Workers` of its own: a change to pool.rs's is not one to it
@@ -174,6 +180,7 @@ RUST_RUNS = {
     "test_path": {"src/aliases.rs": ["via_path"]},
     "test_glob": {"src/aliases.rs": ["via_glob"]},
     "test_wrapped": {"src/hot.rs": ["wrapped"]},
+    "test_limit": {"src/reader.rs": ["limit"]},
 }
 
 # (edits: path -> (old, new) or a new file's text; the tests selected; whether main ran every test)
@@ -192,6 +199,11 @@ RUST_CASES = {
     "an associated constant: the code naming its type": (
         {"src/pool.rs": ("pub const MAX: usize = 4;", "pub const MAX: usize = 8;")},
         {"test_start", "test_user", "test_mod", "test_alias", "test_path", "test_wrapped"}),
+    # (beside a changed function: that function's tests -- a glob import runs nothing as the file
+    # loads, and no test reads it through the module, so neither every test nor the folder's)
+    "a test module appended, importing its parent's names by a glob": (
+        {"src/hot.rs": ("    y + 1\n}\n", "    y + 2\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n")},
+        {"test_spare"}),
     "an attribute of an enum: the code naming it": (
         {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err", "test_glob"}),
     "a parameter of a trait's function, on a line of its own: the code calling it": (
@@ -301,3 +313,57 @@ def test_a_declaration_change_selects_the_tests_running_code_naming_it(graph, tm
     sel = json.loads(res.stdout)
     assert not sel["run_all"], sel["run_all"]
     assert {t.split("::")[0].rsplit("/", 1)[-1].removesuffix(".py") for t in sel["tests"]} == expected, sel["tests"]
+
+
+G = "pub use crate::consts::*;\n"
+G2 = "pub use crate::consts2::*;\n"
+
+
+@pytest.mark.parametrize("path, before, after", [
+    ("src/facade.rs", G, G2),  # a declaration-only file
+    ("src/reader.rs", RUST["src/reader.rs"], G2 + RUST["src/reader.rs"]),  # a measured one
+    # in a group, both sides
+    ("src/facade.rs", "pub use crate::{consts::*, pool::Workers};\n", "pub use crate::{consts2::*, pool::Workers};\n"),
+    # after an attribute on its line, one line and grouped over lines
+    ("src/facade.rs", "#[allow(unused)] " + G, "#[allow(unused)] " + G2),
+    ("src/facade.rs", "#[allow(unused)] pub use crate::{\n    consts::*,\n};\n",
+     "#[allow(unused)] pub use crate::{\n    consts2::*,\n};\n"),
+    # two inline modules swapping theirs: the file's set is the same, `facade::a::LIMIT` isn't
+    ("src/facade.rs", G + "pub mod a {\n    " + G + "}\npub mod b {\n    " + G2 + "}\n",
+     G + "pub mod a {\n    " + G2 + "}\npub mod b {\n    " + G + "}\n"),
+])
+def test_a_changed_glob_re_export_runs_every_test(graph, tmp_path, monkeypatch, path, before, after):
+    """What a glob re-export passes on (`pub use crate::consts::*;`) no name says, nor any edge:
+    code reads it through the module (`crate::facade::LIMIT`) with no import. An existing file
+    changing one runs every test (a new file's had no reader)."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, {**RUST, path: before}, RUST_RUNS)
+    head = _change(root, repo, {path: after})
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["run_all"] == [f"{path} (a changed glob re-export passes on what no name says)"]
+
+
+def test_a_comment_beside_a_glob_re_export_runs_no_extra_test(graph, tmp_path, monkeypatch):
+    """A comment's change, or a re-export written in one, is no re-export changed."""
+    files = {**RUST, "src/reader.rs": "pub use crate::consts::*; // the old limit\n// pub use crate::consts::*;\n"
+             + RUST["src/reader.rs"]}
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, files, RUST_RUNS)
+    head = _change(root, repo, {"src/reader.rs": ("// the old limit\n// pub use crate::consts::*;",
+                                                  "// the new limit\n// pub use crate::consts2::*;")})
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["run_all"] == []
+
+
+def test_a_renamed_files_changed_glob_re_export_runs_every_test(graph, tmp_path, monkeypatch):
+    """A renamed file's old text is under its old path: a glob re-export it changed is one an
+    existing reader may read through, not a new file's."""
+    notes = "".join(f"// what the facade passes on, note {k}\n" for k in range(12))  # (git sees a rename)
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, {**RUST, "src/facade.rs": notes + G}, RUST_RUNS)
+    repo.git.mv("src/facade.rs", "src/front.rs")
+    (root / "src/front.rs").write_text(notes + G2)
+    (root / "src/lib.rs").write_text((root / "src/lib.rs").read_text().replace("pub mod facade;", "pub mod front;"))
+    head = _commit(repo, "rename")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["run_all"] == ["src/front.rs (a changed glob re-export passes on what no name says)"]
