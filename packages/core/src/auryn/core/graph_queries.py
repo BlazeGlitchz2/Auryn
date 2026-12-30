@@ -61,12 +61,13 @@ DEFAULT_QUERY_TIMEOUT_MS = 15000
 # request/response seam) so blast radius and reachability span repos and languages
 # in one traversal instead of dying at the first HTTP boundary. The GraphQL seam writes it too
 # (`via: "graphql"`), and the message-bus stitch writes it across a topic (publisher -> subscriber,
-# `via: "message-bus"`): the next step of the same flow, so the reachability walks follow it. A
-# publisher does not wait on or depend on its subscribers, though, so a dependency walk leaves the
-# ASYNC_VIA hops out (see impact.impact_of_diff).
+# `via: "message-bus"`, or `via: "celery"` from a task's sender to the task): the next step of the same
+# flow, so the reachability walks follow it. A publisher does not wait on or depend on its subscribers,
+# though, so a dependency walk leaves the ASYNC_VIA hops out (see impact.impact_of_diff).
 DEFAULT_IMPACT_EDGE_TYPES = ("CALLS", "INVOKES", "DEPENDS_ON", "READS", "WRITES", "REFERENCES")
 DEFAULT_CLOSURE_CALL_EDGE_TYPES = ("CALLS", "INVOKES")
-ASYNC_VIA = ("message-bus",)  # INVOKES `via` values that are not a dependency (fire-and-forget)
+ASYNC_VIA = ("message-bus", "celery")  # INVOKES `via` values that are not a dependency (fire-and-forget)
+# (a Celery `.apply()` runs the task in-process: its `via: "celery-eager"` is a dependency, so not here)
 DEFAULT_CLOSURE_DATA_EDGE_TYPES = ("READS", "WRITES")
 
 _SAFE_REL_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
