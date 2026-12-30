@@ -71,6 +71,9 @@ All notable changes to Auryn are documented here. The format is based on
 - **The session note no longer goes missing on Windows (#1292).** In a repo with no graph, the note that asks for one stayed empty when the home folder couldn't be told (no `USERPROFILE` in the hook's environment). The hooks also read their event, and the session hook git's paths, in Windows' code page, so a folder named in another script came out garbled and the hook stayed silent; both are now read as UTF-8, with or without a byte order mark.
 - **Python: `_Source._lines` no longer splits on form feed or Unicode line separators (#1288).** `str.splitlines()` broke lines at `\x0b`, `\x0c`, `\x1c`–`\x1e`, `\x85`, U+2028, and U+2029, shifting every subsequent line index out of alignment with `ast` line numbers for module-scope `call.code` and leading doc comments. `_Source` now builds `_lines` from the same `\r\n`, `\r`, and `\n` offsets as `_starts`.
 - **C and C++: a resync binds a call or prototype to the project's own new definition, not to another repo's (#1200).** A call to `f()` and a header's `void f();` were linked to another repository's `f` while the project had none. When the project then defined `f` in a new file, with the caller and the header unchanged, a full ingest bound both to the new `f`, but a resync kept them on the other repository's. The resync now re-reads the files that link to a definition the project now has itself. A C++ resync also no longer reads the symbols of a project whose name continues this one's with a dot (`app.copy` next to `app`).
+- **Kotlin: `impact_of_diff` and `auryn impact` find a changed top-level function.** Nothing in the graph said
+  which file such a function is in, so a change to it was reported as no known symbol. It is now `DEFINED_IN`
+  its file, as PHP's functions are. A graph gets the edge with its next Kotlin sync.
 - **Python (deep pass): text that isn't ASCII no longer hides the names after it on its line (#1201).** Jedi was asked about each name at its column in UTF-8 bytes, but it counts characters. After a string such as `"café"` or an emoji on the same line, the position could fall past the name: `self.close()` lost its edge, or got one to something else. The same went for a function used as a value, and for the inferred type of an attribute or a parameter, which came out `Unknown`. A name typed with combining accents now binds too. An existing graph picks this up as its files change, or on a full re-ingest. A file with a lone `\r` as a line ending no longer stops the ingest with an `IndexError`.
 - **Test impact: the tests a class inherits are found in under a second, not minutes.** To find them, `tests-for` matched every path from each class in a changed file (or in a folder it widens to) up through what the class extends and implements. In a C# repository with deep generic bases and interface diamonds, those paths ran into the millions: on a 6,000-file repository, one pull request spent 9 of its 9 minutes there. The hierarchy is now walked one level at a time, visiting each type once. Only methods that carry annotations are read. The selection is unchanged.
 - **Test impact (.NET): a test class with a statically skipped test no longer runs on every pull request (#1326).** A class with a test that didn't run during the recording counts as partly unmeasured and is selected for every change, since elsewhere the test may run. A test whose attribute skips it everywhere (xUnit's `Skip = "..."` on `[Fact]`, `[Theory]`, an `[InlineData]` case or a subclass such as `[ConditionalFact]`, and NUnit's and MSTest's `[Ignore]`) never runs anywhere, so it leaves its class whole. On one large repository, 5 of 6 such classes sampled are now measured; on its SQLite and SQL Server legs these classes were about 24% of the time every pull request paid. A skip counts as static only when the reason the test reported matches such an attribute on that method. The attribute must be on the class that ran it, or inherited from a base class. Comments are ignored, and an `[InlineData]` case's `Skip` covers only that many skipped cases. A skip decided at run time (`Assert.Skip`, `Skip.If`, a condition attribute, xUnit v3's `SkipWhen`/`SkipUnless`) still counts as unmeasured. Removing or changing the `Skip` is a change to the test, which selects its class and every class that inherits it.
@@ -107,6 +110,38 @@ All notable changes to Auryn are documented here. The format is based on
   - `auryn-recording.json`: a small sidecar with what no standard holds, such as the test list, the commit and the selection.
 
   One job then runs `coverage collect --merge DIR...`. It combines the coverage with coverage.py's own API and writes the graph a single run of every shard's tests writes: the union of the shards' test lists, a test measured if any shard ran it, and a parametrized test's split cases timed by their sum. A shard whose run failed, a folder without a finished recording, and shards of another commit stop the merge. Shards run with `--tests` (and `--since`) update only those tests, as an incremental `coverage collect` does. `coverage collect` without the new options is unchanged. auryn-core now depends on `coverage` (coverage.py).
+- **Docs in the graph ([ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
+  Markdown file (`.md`, `.markdown`, `.mdx`) is a `Document`, each heading a `Section` (`HAS_SECTION`,
+  nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
+  are read with the parser their renderers use, pulldown-cmark (through pyromark), plus MkDocs notes
+  and tabs. Built into `auryn-core`. One language package changes, by one edge (Kotlin, under
+  Fixed).
+  - A `docs` enrichment links what a section names to the code (`LINKS_TO` too): a code span
+    (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
+    to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was
+    written (`via`) and how it matched (`resolution`). A name the code does not define keeps a
+    `CodeRef` placeholder (`reason: not_found`, a possible stale doc), which links by itself when the
+    code appears; a library's name, or one too many symbols share, links to nothing.
+  - Two kinds of mention don't link by default (`AURYN_DOC_LINKS=all` links them): a bare name and a
+    name several symbols share. Blind judges checked 580 links from
+    six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
+    95 of 99, imports in examples 74 of 78, bare names 88 of 100, shared names 26 of 100.
+  - An import whose full path names nothing falls back to a symbol inside the module it is imported
+    from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
+    own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
+  - Translated docs, under a folder or with a file name ending in a non-English locale code
+    (`docs/zh-CN/`, `README.ja.md`), are left out. `AURYN_DOC_COPIES=keep` reads them. It and
+    `AURYN_DOC_LINKS` must be set for every sync, a git hook's included.
+  - Incremental: a commit re-reads the docs it changed and the docs that link into them. The stitch
+    re-links only the docs the commit reaches (a doc that names a changed file's code, or a name the
+    commit added), and writes only the edges and placeholders that changed. A commit that changes no
+    doc reads no doc. Walking commits forward, back and repeated gives the same graph as a full ingest.
+  - Agents reach the docs with `related` over `LINKS_TO`: the sections that name a symbol (`in`), and
+    the code and docs a section points at (`out`).
+  - A heading named like a symbol (`## Ledger`, `### Ledger.post`) never hides it: `related`,
+    `path_between` and `ask` take the code, and `locate` lists code first. A name only a heading has
+    finds its section, and so does the section's own name (`docs/setup.md#install`). A doc is found by
+    its path (`docs/setup.md`).
 
 ### Fixed
 - **Deleting a symbol no longer drops the calls to it from a project whose name continues this one's.** With `app` and `app.copy` (or `app/lib`) in one graph, a resync of `app` took the other project's callers for its own, so their `CALLS` edges went with the deleted symbol. They now go back to an `extern://` placeholder, as any other project's do.

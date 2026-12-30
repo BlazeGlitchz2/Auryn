@@ -81,8 +81,8 @@ so the first agent session there starts with a graph.
   holds earlier runs. `--no-wait` returns at once (for scripts). Open the agent once the index is
   done. One that is already open has to be closed and opened again: an agent connects to Auryn
   when it starts. In Claude Code, `claude --continue` keeps the conversation. A repo
-  with no files in a language Auryn can read has nothing to index: `install` says so, and leaves the
-  repo unregistered and its git hooks as they were. When its files need a plugin that is not
+  with no code, infrastructure files or Markdown that Auryn can read has nothing to index: `install`
+  says so, and leaves the repo unregistered and its git hooks as they were. When its files need a plugin that is not
   installed, `install` names the plugin and the commands to run.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
