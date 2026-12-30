@@ -1364,8 +1364,10 @@ _FILE_HOLDS = (
     "RETURN DISTINCT x.id, x.name, labels(x)",
 )
 # What a file's types hold, without what another file defines: a Go method, a C++ method defined out of line,
-# a method of a reopened Ruby class or a Swift extension (those carry their own `file_path`, C# `file`).
-_HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids MATCH (t)-[:{_HOLDS}*1..]->(m:Entity) "
+# a method of a reopened Ruby class or a Swift extension (those carry their own `file_path`, C# `file`). It starts at
+# the types no other of $ids holds: from each link of a chain of nested types, the rest would be walked again.
+_HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids OPTIONAL MATCH (up:Entity)-[:{_HOLDS}]->(t) WHERE up.id IN $ids "
+                  f"WITH t, count(up) AS holders WHERE holders = 0 MATCH (t)-[:{_HOLDS}*1..]->(m:Entity) "
                   "WHERE NOT ()-[:DEFINES|DECLARES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
                   "AND (coalesce(m.file_path, m.file) IS NULL OR coalesce(m.file_path, m.file) = $path) "
                   "RETURN DISTINCT m.id, m.name, labels(m)")

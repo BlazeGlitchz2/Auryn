@@ -408,6 +408,16 @@ def test_members_nested_deep_are_not_left_out(graph, node_id):
     assert {r["id"] for r in answer["related"]} == {f"c{i}" for i in range(1, 13)} and answer["through_members"] == 12
 
 
+def test_a_file_linked_to_its_nested_types_too_answers_for_all_their_methods(graph):
+    # The file DEFINES the outer class and the two in it: only the outer one is where the walk starts.
+    graph.query("CREATE (f:File:Entity {id: 'f', path: 'a.cpp'}), (a:Class:Entity {id: 'a'}), "
+                "(b:Class:Entity {id: 'b'}), (c:Class:Entity {id: 'c'}), (a)-[:HAS_NESTED_TYPE]->(b)-[:HAS_NESTED_TYPE]->(c) "
+                "WITH f, [a, b, c] AS types UNWIND types AS t CREATE (f)-[:DEFINES]->(t), "
+                "(t)-[:HAS_METHOD]->(:Method:Entity {id: 'm' + t.id})<-[:CALLS]-(:Function:Entity {id: 'u' + t.id})")
+    answer, _own = gq.related_uses(graph, "f")
+    assert {r["id"] for r in answer["related"]} == {"ua", "ub", "uc"} and answer["through_members"] == 3
+
+
 def test_a_header_with_a_forward_declaration_does_not_hold_the_class(falkordb_connection, graph):
     # store.h: `class IStore { virtual int read() = 0; };`. service.h: `class IStore;`. The class is DEFINED_IN
     # both. No file has a body for `read`: the header that declares it is the only one it can belong to.
@@ -630,6 +640,21 @@ def test_both_directions_of_a_class_keep_the_member_each_one_goes_with(falkordb_
     recs = {r["id"]: r for r in json.loads(_related(server, node_id="K", direction="both", format="json"))["related"]}
     assert (recs["use"]["direction"], recs["save"]["direction"]) == ("both", "out")
     assert recs["use"]["members"] == {"in": {"hop": 1, "names": ["a"]}, "out": {"hop": 1, "names": ["b"]}}
+
+
+def test_a_member_tag_says_how_far_away_when_the_two_directions_differ(falkordb_connection, graph):
+    # `u` calls `a`; `b` reaches it over two others. `v` takes a K, and `b` calls it through one other.
+    graph.query(
+        "CREATE (k:Class {id: 'K', name: 'K'}), (a:Method {id: 'K.a', name: 'a'}), (b:Method {id: 'K.b', name: 'b'}), "
+        "(k)-[:HAS_METHOD]->(a), (k)-[:HAS_METHOD]->(b), (u:Function {id: 'u', name: 'u'}), (u)-[:CALLS]->(a), "
+        "(m1:Function {id: 'm1', name: 'm1'}), (m2:Function {id: 'm2', name: 'm2'}), (b)-[:CALLS]->(m1), "
+        "(m1)-[:CALLS]->(m2), (m2)-[:CALLS]->(u), (v:Function {id: 'v', name: 'v'}), (v)-[:DEPENDS_ON]->(k), "
+        "(m1)-[:CALLS]->(v)"
+    )
+    text = _related(create_server(falkordb_connection, graph.name), node_id="K", direction="both", max_depth=3)
+    assert "u [calls a at hop 1; reached from b at hop 3]" in text
+    assert "v [DEPENDS_ON K at hop 1; reached from b at hop 2]" in text
+    assert "m2 [reaches a; reached from b] (hop 2)" in text  # as far both ways: the line's own hop says it
 
 
 def test_a_class_shows_the_call_lines_of_its_callers(falkordb_connection, graph):

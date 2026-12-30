@@ -769,9 +769,9 @@ def _related_tag(rec: dict, direction: str, calls: bool) -> str:
             names = members[way]["names"]
             named = ", ".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "")
             if _hops(rec, way) > 1:
-                tags.append(f"{far} {named}" + (f" by {by}" if by else ""))
+                tags.append(f"{far} {named}" + (f" by {by}" if by else "") + at)
             else:
-                tags.append(f"{by}{'' if way == 'in' else ' of'} {named}" if by else f"{near} {named}")
+                tags.append((f"{by}{'' if way == 'in' else ' of'} {named}" if by else f"{near} {named}") + at)
         elif by:
             tags.append(f"{by} {way}{at}" if direction == "both" else by)
         elif direction == "both" and not members and (rec.get("direction") or "both") in (way, "both"):
