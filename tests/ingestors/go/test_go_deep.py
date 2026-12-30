@@ -652,20 +652,35 @@ def test_processor_shares_follow_the_users_concurrency(monkeypatch):
     assert _gs._processor_shares({"a": 0, "b": 0}, 2) == {"a": 6, "b": 6}  # no callable at all
 
 
-@pytest.mark.parametrize("limit, expected", [("150000 100000\n", 2), ("50000 100000\n", 1), ("max 100000\n", None),
-                                             ("99900000 100000\n", None), (None, None)])
-def test_processors_follow_the_limit_of_a_container(monkeypatch, tmp_path, limit, expected):
-    # Go keeps to this limit only while GOMAXPROCS is unset. A share of the HOST's processors would give a
-    # module in a small container more compilers than it had without a share.
-    path = tmp_path / "cpu.max"
-    monkeypatch.setattr(_gs, "_CPU_LIMIT_FILE", str(path))
-    without = _gs._processors()  # no such file: not in a container
-    assert without >= 1
-    if limit is not None:
-        path.write_text(limit)
-    assert _gs._processors() == (without if expected is None else min(expected, without))
+@pytest.mark.parametrize("own, limits, expected", [
+    ("0::/\n", {".": "200000 100000"}, 2),  # a container with a cgroup namespace of its own: it is the top
+    ("0::/app.slice/app.service\n", {"app.slice/app.service": "200000 100000"}, 2),  # systemd's CPUQuota
+    ("0::/app.slice/app.service\n", {"app.slice": "200000 100000", "app.slice/app.service": "max 100000"}, 2),
+    ("0::/app.slice/app.service\n", {"app.slice": "200000 100000", "app.slice/app.service": "400000 100000"}, 2),
+    ("0::/app.slice/app.service\n", {"app.slice": "400000 100000", "app.slice/app.service": "200000 100000"}, 2),
+    ("0::/docker/abc\n", {".": "200000 100000"}, 2),  # the path from outside: no such folder in the container
+    ("0::/app.slice/app.service\n", {"app.slice": "max 100000", "app.slice/app.service": "max 100000"}, 24),
+    ("0::/app.slice/app.service\n", {"app.slice/other.service": "200000 100000"}, 24),  # not above this process
+    ("0::/\n", {".": "150000 100000"}, 2), ("0::/\n", {".": "50000 100000"}, 1),  # rounded up, never 0
+    ("0::/\n", {".": "9900000 100000"}, 24),  # more than the computer has
+    ("4:cpu,cpuacct:/docker/abc\n", {}, 24),  # cgroup v1 is not read
+    (None, {}, 24),  # not Linux
+])
+def test_processors_follow_the_limit_of_every_cgroup_above(monkeypatch, tmp_path, own, limits, expected):
+    # Go keeps to a limit only while GOMAXPROCS is unset. A share of ALL processors would give a module more
+    # compilers than it had without a share. With 3 modules, 24 processors and a limit of 2: 3 x 8, not 3 x 2.
+    if own is not None:
+        (tmp_path / "own").write_text(own)
+    for group, limit in limits.items():
+        (tmp_path / "groups" / group).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "groups" / group / "cpu.max").write_text(limit + "\n")
+    monkeypatch.setattr(_gs, "_OWN_CGROUP", str(tmp_path / "own"))
+    monkeypatch.setattr(_gs, "_CGROUPS", str(tmp_path / "groups"))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: range(24), raising=False)  # macOS has none
     monkeypatch.delenv("AURYN_SCIP_GO_CONCURRENCY", raising=False)
-    assert _gs._scip_concurrency() == _gs._processors()
+    assert _gs._processors() == _gs._scip_concurrency() == expected
+    shares = _gs._processor_shares({"a": 1, "b": 1, "c": 1}, min(3, expected))
+    assert all(share is None or share <= expected for share in shares.values())
 
 
 def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):

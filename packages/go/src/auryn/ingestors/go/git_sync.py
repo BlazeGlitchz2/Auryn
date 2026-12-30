@@ -156,20 +156,36 @@ def _scip_concurrency() -> int:
     return _processors()
 
 
-_CPU_LIMIT_FILE = "/sys/fs/cgroup/cpu.max"  # a container's own limit (cgroup v2), seen from inside it
+_OWN_CGROUP = "/proc/self/cgroup"  # Linux: the cgroup this process is in; for cgroup v2 the line "0::<path>"
+_CGROUPS = "/sys/fs/cgroup"  # Linux: every cgroup is a folder in here, its processor limit the file `cpu.max`
+
+
+def _cpu_limit_files() -> list[str]:
+    """The `cpu.max` of this process's cgroup and of each one above it: all their limits hold (cgroup v2 only).
+    A container may name its cgroup by the path it has outside. That folder is missing inside, and the
+    container's limit is the one at the top."""
+    try:
+        with open(_OWN_CGROUP) as f:
+            path = next((line[3:].rstrip("\n") for line in f if line.startswith("0::")), "")
+    except (OSError, ValueError):  # not Linux
+        path = ""
+    parts = path.split("/")  # the path starts with "/": the first part is empty and stands for the top
+    return [os.path.join(_CGROUPS, *parts[:n], "cpu.max") for n in range(1, len(parts) + 1)]
 
 
 def _processors() -> int:
-    """The number of processors a program started here may use: the computer's, or a container's smaller
-    limit. Go finds that limit by itself, but not once `GOMAXPROCS` is set -- so a share of the processors
-    must start from the limit, or it could be more than the run would have taken without it."""
+    """The number of processors a program started here may use: the computer's, or the smaller limit of a
+    container or a service. Go finds such a limit by itself, but not once `GOMAXPROCS` is set -- so a share of
+    the processors must start from the limit, or it could be more than the run would have taken without it."""
     count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    try:
-        with open(_CPU_LIMIT_FILE) as f:
-            quota, period = f.read().split()  # "max <period>" when there is no limit
-        return max(1, min(count, math.ceil(int(quota) / int(period))))
-    except (OSError, ValueError):
-        return count
+    for path in _cpu_limit_files():
+        try:
+            with open(path) as f:
+                quota, period = f.read().split()  # "max <period>" when there is no limit
+            count = min(count, math.ceil(int(quota) / int(period)))
+        except (OSError, ValueError):
+            continue
+    return max(1, count)
 
 
 def _processor_shares(sizes: dict[str, int], workers: int) -> dict[str, int | None]:
