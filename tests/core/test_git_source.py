@@ -4,6 +4,7 @@ tree listing, blob reading, and excluded-directory filtering."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import git
@@ -301,3 +302,51 @@ def test_resolve_ref_preserves_git_error_on_non_unknown_failure(cache, monkeypat
     monkeypatch.setattr("auryn.core.git_source.subprocess.run", fake_empty)
     with pytest.raises(ValueError, match="main"):
         cache.resolve_ref("main")
+
+
+def _git(repo_dir, *args, env=None):
+    return subprocess.run(["git", *args], cwd=repo_dir, env=env or clean_git_env(), check=True,
+                          capture_output=True).stdout.decode().strip()
+
+
+def test_list_refs_sorts_a_tag_of_a_tag_by_its_commit(tmp_path):
+    """`%(*committerdate)` peels one level only on older git: a tag of an annotated tag still sorts
+    by the commit it leads to (as `repo.commit(name)` did), not last."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    for day, name in ((1, "old"), (2, "new")):
+        env = {**clean_git_env(), "GIT_AUTHOR_DATE": f"2026-01-0{day}T00:00:00Z", "GIT_COMMITTER_DATE": f"2026-01-0{day}T00:00:00Z"}
+        (repo / "f.txt").write_text(name)
+        _git(repo, "add", "f.txt")
+        _git(repo, "commit", "-qm", name, env=env)
+        _git(repo, "tag", "-a", name, "-m", name, env=env)
+    _git(repo, "tag", "-a", "outer", "-m", "outer", "new")  # a tag of the annotated tag `new`
+    cache = GitRepoCache(str(repo), tmp_path / "cache")
+    tags = cache.list_refs()["tags"]
+    assert tags.index("outer") < tags.index("old") and tags.index("new") < tags.index("old")
+    assert cache._commit_time("refs/tags/outer") == cache._commit_time("refs/tags/new") != ""
+
+
+def test_list_refs_keeps_a_branch_name_that_is_not_utf8(tmp_path):
+    """A name git allows but UTF-8 can't decode is listed as its bytes (surrogateescape), so the
+    listed name resolves again -- not replaced by U+FFFD."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    (repo / "f.txt").write_text("x")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-qm", "x")
+    sha = _git(repo, "rev-parse", "HEAD")
+    # (packed-refs: a loose ref would be a file name the file system may refuse)
+    (repo / ".git" / "packed-refs").write_bytes(b"# pack-refs with: peeled fully-peeled sorted \n"
+                                                + sha.encode() + b" refs/heads/br-\xff\n")
+    cache = GitRepoCache(str(repo), tmp_path / "cache")
+    name = b"br-\xff".decode("utf-8", "surrogateescape")
+    assert name in cache.list_refs()["branches"]
+    if os.name != "nt":  # (Windows passes arguments as Unicode: no way to name those bytes)
+        assert cache.resolve_ref(name) == sha

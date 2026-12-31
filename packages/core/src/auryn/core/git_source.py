@@ -354,26 +354,20 @@ class GitRepoCache:
                 "--format=%(refname)\t%(*committerdate:unix)\t%(committerdate:unix)",
                 ref_prefix,
             ]
-            run = subprocess.run(
-                cmd,
-                env=clean_git_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
+            run = subprocess.run(cmd, env=clean_git_env(), capture_output=True, check=False)
             if run.returncode != 0:
-                raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
+                raise git.GitCommandError(cmd, run.returncode, run.stderr.decode("utf-8", "replace"), "")
             strip = f"{ref_prefix}/"
             items: list[tuple[int, str]] = []
-            for line in run.stdout.split("\n"):
+            for line in run.stdout.split(b"\n"):  # (only LF: a name may hold U+2028, never LF or TAB)
                 if not line:
                     continue
-                refname, peeled, direct = line.split("\t", 2)
-                # Annotated tags store taggerdate on the tag object itself; prefer the peeled commit date.
-                stamp = int(peeled or direct or "0")
-                items.append((stamp, refname.removeprefix(strip)))
+                # a name that isn't UTF-8 kept as its bytes (surrogateescape), so resolve_ref finds it
+                refname, peeled, direct = line.decode("utf-8", "surrogateescape").split("\t", 2)
+                # An annotated tag has no committer date of its own: its commit's (`*`, one level
+                # peeled). A tag of a tag peels further only in `git log` (older git stops `*` at one level).
+                stamp = peeled or direct or self._commit_time(refname)
+                items.append((int(stamp or "0"), refname.removeprefix(strip)))
             items.sort(key=lambda item: item[0], reverse=True)
             return [name for _stamp, name in items]
 
@@ -382,6 +376,14 @@ class GitRepoCache:
             "tags": by_recency("refs/tags"),
             "default_branch": self.default_ref(),
         }
+
+    def _commit_time(self, refname: str) -> str:
+        """The committer time of the commit `refname` (a full `refs/...` name) leads to, through any
+        number of tags; "" when it leads to none (a tag of a tree)."""
+        run = subprocess.run(["git", "-C", str(self._path), "log", "-1", "--format=%ct", refname, "--"],
+                             env=clean_git_env(), capture_output=True, check=False)
+        out = run.stdout.decode("ascii", "replace").strip()
+        return out if run.returncode == 0 and out.isdigit() else ""
 
     def _all_files(self, sha: str) -> list[tuple[str, str]]:
         """Every allowed (path, blob_sha) at `sha`, computed by ONE tree traversal and cached.
