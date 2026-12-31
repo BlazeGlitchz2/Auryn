@@ -970,3 +970,39 @@ def test_iter_commits_preserves_shallow_boundary_parents(tmp_path) -> None:
     assert len(commits) == 1
     assert commits[0].hexsha == second
     assert commits[0].parents == (first,)
+
+
+def test_first_summary_line_preserves_unicode_line_separator() -> None:
+    assert git_info._first_summary_line("subject\u2028continued\nbody") == "subject\u2028continued"
+
+
+def test_raw_commit_parents_ignores_unicode_line_separators_in_headers(tmp_path) -> None:
+    import subprocess
+
+    def _run_git(cwd, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    origin = tmp_path / "u2028-origin"
+    origin.mkdir()
+    _run_git(origin, "init", "-b", "main")
+    _run_git(origin, "config", "user.name", "Ada")
+    _run_git(origin, "config", "user.email", "ada@example.org")
+    (origin / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _run_git(origin, "add", ".")
+    _run_git(origin, "commit", "-m", "first")
+    first = _run_git(origin, "rev-parse", "HEAD")
+
+    fake = "0" * 40
+    _run_git(origin, "config", "user.name", f"Ada\u2028parent {fake}\u2028End")
+    (origin / "a.py").write_text("x = 2\n", encoding="utf-8")
+    _run_git(origin, "add", ".")
+    _run_git(origin, "commit", "-m", "second")
+    second = _run_git(origin, "rev-parse", "HEAD")
+
+    assert git_info._raw_commit_parents(str(origin), second) == (first,)

@@ -190,6 +190,26 @@ def no_delta(stats) -> bool:
         "edges_removed"))
 
 
+def record_commit_kind(
+    writer,
+    project_ids: list[str],
+    commit_sha: str | None,
+    commit_kind: str,
+) -> None:
+    """Record whether `commit_sha` is a git commit id or a directory content hash."""
+    if not project_ids or not commit_sha:
+        return
+    try:
+        writer.query(
+            "UNWIND $ids AS id MATCH (p:Project {id: id}) "
+            "WHERE p.commit_sha = $sha AND coalesce(p.commit_kind, '') <> $kind "
+            "SET p.commit_kind = $kind",
+            {"ids": project_ids, "sha": commit_sha, "kind": commit_kind},
+        )
+    except Exception:  # noqa: BLE001 -- bookkeeping must not fail an otherwise successful sync
+        log.warning("Failed to record commit_kind for %s", project_ids, exc_info=True)
+
+
 def standalone(writer, language: str, project_id: str, run: Callable[[], object], deep_runs: bool = True):
     """The same check and stamps around a language's own sync entry point, which core ingest doesn't
     wrap (`auryn git-sync csharp`, the viewer's sync): returns `run()`'s stats. A graph only this entry
@@ -211,6 +231,7 @@ def standalone(writer, language: str, project_id: str, run: Callable[[], object]
     fast_v = lang.parser_version() if lang.parser_version else None
     deep_v = lang.deep_parser_version() if lang.deep_parser_version else None
     stats = run()
+    record_commit_kind(writer, [project_id], getattr(stats, "commit_sha", None), "commit")
     if reparsed or not no_delta(stats):
         if fast_v is not None:
             stamp(writer, project_id, PARSE_VERSION, fast_v)

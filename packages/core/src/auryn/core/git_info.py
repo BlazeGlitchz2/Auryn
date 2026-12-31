@@ -268,9 +268,9 @@ def _is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
 
 
 def _first_summary_line(message: str) -> str:
-    for line in message.splitlines():
+    for line in message.split("\n"):
         if line.strip():
-            return line
+            return line.rstrip("\r")
     return ""
 
 
@@ -301,11 +301,11 @@ def _raw_commit_parents(repo_dir: str, sha: str) -> tuple[str, ...]:
     if proc.returncode != 0:
         return ()
     parents: list[str] = []
-    for line in proc.stdout.decode("utf-8", "replace").splitlines():
-        if not line:
+    for raw_line in proc.stdout.split(b"\n"):
+        if not raw_line:
             break
-        if line.startswith("parent "):
-            parents.append(line[7:].strip())
+        if raw_line.startswith(b"parent "):
+            parents.append(raw_line[7:].decode("ascii", "replace").strip())
     return tuple(parents)
 
 
