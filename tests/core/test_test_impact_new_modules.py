@@ -106,6 +106,50 @@ def test_a_new_module_in_a_folder_something_loads_by_name_also_selects_what_runs
     assert "tests/test_other.py::test_other" not in sel.tests
 
 
+OWN_TEST = "from pkg.{0} import f\n\n\ndef test_new():\n    assert f(1) == 1\n"
+
+
+def test_a_new_plugin_with_its_own_test_still_selects_what_runs_the_loader(graph, tmp_path):
+    """The usual way to add one: its own test imports it, and test_load, which loads every plugin, may
+    fail on it. Before: only its own test, which seemed to say all of what runs it."""
+    sel = _select(graph, tmp_path, {"pkg/plugins/p2.py": NEW_MODULE, "tests/test_p2.py": OWN_TEST.format("plugins.p2")})
+    assert sel.run_all == []
+    assert sorted(sel.tests) == ["tests/test_p2.py::test_new", "tests/test_plugins.py::test_load"]
+
+
+@pytest.mark.parametrize("plugin, test", [
+    ("NAME = 'p2'\n", "from pkg.plugins.p2 import NAME\n\n\ndef test_new():\n    assert NAME\n"),
+    ("from pkg.core import add\n\n\ndef f(x):\n    return add(x, 0)\n", "from pkg.plugins.p2 import f\n\n\ndef test_new():\n    assert f(1) == 1\n"),
+], ids=["constants", "calls-measured-code"])
+def test_a_new_plugin_of_any_kind_with_its_own_test_selects_the_loaders_tests(graph, tmp_path, plugin, test):
+    sel = _select(graph, tmp_path, {"pkg/plugins/p2.py": plugin, "tests/test_p2.py": test})
+    assert sel.run_all == []
+    assert {"tests/test_p2.py::test_new", "tests/test_plugins.py::test_load"} <= set(sel.tests)
+
+
+@pytest.mark.parametrize("path, module, more", [
+    ("pkg/plugins/models.py", "plugins.models", ["tests/test_plugins.py::test_load"]), ("pkg/helpers/models.py", "helpers.models", [])])
+def test_a_new_module_of_a_name_a_framework_loads_with_its_own_test_selects_the_loaders_tests(graph, tmp_path, path, module, more):
+    sel = _select(graph, tmp_path, {path: NEW_MODULE, "tests/test_new.py": OWN_TEST.format(module)})
+    assert sel.run_all == []
+    assert sorted(sel.tests) == ["tests/test_new.py::test_new", *more]
+
+
+def test_a_new_module_with_its_own_test_selects_what_already_tried_to_import_it(graph, tmp_path, monkeypatch):
+    """`other()` imports it when it is there: it is now, and test_other runs another branch."""
+    other = "def other():\n    try:\n        from pkg.helpers.extra import f\n    except ImportError:\n        return 7\n    return f(8)\n"
+    monkeypatch.setitem(BASE, "pkg/other.py", other)
+    sel = _select(graph, tmp_path, {"pkg/helpers/extra.py": NEW_MODULE, "tests/test_extra.py": OWN_TEST.format("helpers.extra")})
+    assert sel.run_all == []
+    assert sorted(sel.tests) == ["tests/test_extra.py::test_new", "tests/test_other.py::test_other"]
+
+
+def test_a_new_module_with_its_own_test_that_nothing_else_loads_selects_that_test(graph, tmp_path):
+    sel = _select(graph, tmp_path, {"pkg/helpers/extra.py": NEW_MODULE, "tests/test_extra.py": OWN_TEST.format("helpers.extra")})
+    assert sel.run_all == []
+    assert sorted(sel.tests) == ["tests/test_extra.py::test_new"]
+
+
 def test_a_loader_building_names_under_its_folder_selects_its_tests(graph, tmp_path):
     """`import_module(f"pkg.helpers.{name}")` may load a new module there, whatever imports it."""
     loader = ("import importlib\n\n\ndef stitch(name='x'):\n"
