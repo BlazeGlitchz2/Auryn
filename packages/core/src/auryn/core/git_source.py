@@ -358,7 +358,7 @@ class GitRepoCache:
             if run.returncode != 0:
                 raise git.GitCommandError(cmd, run.returncode, run.stderr.decode("utf-8", "replace"), "")
             strip = f"{ref_prefix}/"
-            items: list[tuple[int, str]] = []
+            rows: list[tuple[str, str]] = []
             for line in run.stdout.split(b"\n"):  # (only LF: a name may hold U+2028, never LF or TAB)
                 if not line:
                     continue
@@ -366,8 +366,9 @@ class GitRepoCache:
                 refname, peeled, direct = line.decode("utf-8", "surrogateescape").split("\t", 2)
                 # An annotated tag has no committer date of its own: its commit's (`*`, one level
                 # peeled). A tag of a tag peels further only in `git log` (older git stops `*` at one level).
-                stamp = peeled or direct or self._commit_time(refname)
-                items.append((int(stamp or "0"), refname.removeprefix(strip)))
+                rows.append((refname, peeled or direct))
+            late = self._commit_times([r for r, stamp in rows if not stamp])
+            items = [(int(stamp or late.get(r) or "0"), r.removeprefix(strip)) for r, stamp in rows]
             items.sort(key=lambda item: item[0], reverse=True)
             return [name for _stamp, name in items]
 
@@ -377,13 +378,34 @@ class GitRepoCache:
             "default_branch": self.default_ref(),
         }
 
-    def _commit_time(self, refname: str) -> str:
-        """The committer time of the commit `refname` (a full `refs/...` name) leads to, through any
-        number of tags; "" when it leads to none (a tag of a tree)."""
-        run = subprocess.run(["git", "-C", str(self._path), "log", "-1", "--format=%ct", refname, "--"],
-                             env=clean_git_env(), capture_output=True, check=False)
-        out = run.stdout.decode("ascii", "replace").strip()
-        return out if run.returncode == 0 and out.isdigit() else ""
+    def _commit_times(self, refnames: list[str]) -> dict[str, str]:
+        """{refname: committer time} of the commit each full `refs/...` name leads to, through any
+        number of tags -- one `git cat-file` for them all; a name leading to no commit (a tag of a
+        tree) is left out."""
+        if not refnames:
+            return {}
+        run = subprocess.run(["git", "-C", str(self._path), "cat-file", "--batch"], env=clean_git_env(),
+                             input=b"".join(f"{r}^{{commit}}\n".encode("utf-8", "surrogateescape") for r in refnames),
+                             capture_output=True, check=False)
+        out, data, at = {}, run.stdout, 0
+        for r in refnames:  # one answer each, in order: "<oid> commit <size>\n<body>\n", or "<name> missing\n"
+            end = data.find(b"\n", at)
+            if end < 0:
+                break
+            header = data[at:end].split(b" ")
+            at = end + 1
+            if len(header) != 3 or not header[2].isdigit():
+                continue
+            body = data[at:at + int(header[2])]
+            at += int(header[2]) + 1
+            for line in body.split(b"\n"):
+                if not line:  # the headers end
+                    break
+                if line.startswith(b"committer "):
+                    parts = line.rsplit(b" ", 2)
+                    if len(parts) == 3 and parts[1].isdigit():
+                        out[r] = parts[1].decode()
+        return out
 
     def _all_files(self, sha: str) -> list[tuple[str, str]]:
         """Every allowed (path, blob_sha) at `sha`, computed by ONE tree traversal and cached.
@@ -430,7 +452,10 @@ class GitRepoCache:
                 continue
             if reader is not None:
                 # Read only the head -- a generator banner is at the top -- so this stays cheap.
-                head = reader.read(obj_sha, generated.HEAD_BYTES)
+                try:
+                    head = reader.read(obj_sha, generated.HEAD_BYTES)
+                except KeyError as e:  # a broken object store: an error the CLI reports, not a traceback
+                    raise RuntimeError(f"git object {obj_sha} of {path!r} is missing from {self._path}") from e
                 reason = generated.is_generated(path, head)
                 if reason:
                     skipped.append((path, reason))

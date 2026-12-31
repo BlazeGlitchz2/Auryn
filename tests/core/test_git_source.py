@@ -324,10 +324,13 @@ def test_list_refs_sorts_a_tag_of_a_tag_by_its_commit(tmp_path):
         _git(repo, "commit", "-qm", name, env=env)
         _git(repo, "tag", "-a", name, "-m", name, env=env)
     _git(repo, "tag", "-a", "outer", "-m", "outer", "new")  # a tag of the annotated tag `new`
+    _git(repo, "tag", "-a", "tree", "-m", "tree", "HEAD^{tree}")  # leads to no commit
     cache = GitRepoCache(str(repo), tmp_path / "cache")
     tags = cache.list_refs()["tags"]
     assert tags.index("outer") < tags.index("old") and tags.index("new") < tags.index("old")
-    assert cache._commit_time("refs/tags/outer") == cache._commit_time("refs/tags/new") != ""
+    assert tags[-1] == "tree"
+    times = cache._commit_times(["refs/tags/tree", "refs/tags/outer", "refs/tags/missing", "refs/tags/new"])
+    assert times["refs/tags/outer"] == times["refs/tags/new"] and set(times) == {"refs/tags/outer", "refs/tags/new"}
 
 
 def test_list_refs_keeps_a_branch_name_that_is_not_utf8(tmp_path):
