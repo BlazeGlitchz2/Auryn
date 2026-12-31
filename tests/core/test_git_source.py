@@ -221,7 +221,11 @@ def _init_sha256_repo(repo_dir):
     return first_sha, second_sha
 
 
-def test_sha256_repository_resolve_list_diff_and_read(tmp_path):
+def test_sha256_repository_resolve_list_diff_and_read(tmp_path, monkeypatch):
+    # SHA-256 pack .keep filenames exceed Windows MAX_PATH inside pytest's tmp_path.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.longpaths")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
     origin = tmp_path / "sha256_origin"
     first_sha, second_sha = _init_sha256_repo(origin)
     assert len(second_sha) == 64
@@ -353,3 +357,17 @@ def test_list_refs_keeps_a_branch_name_that_is_not_utf8(tmp_path):
     assert name in cache.list_refs()["branches"]
     if os.name != "nt":  # (Windows passes arguments as Unicode: no way to name those bytes)
         assert cache.resolve_ref(name) == sha
+
+
+def test_all_files_converts_truncated_blob_eof_to_runtime_error(tmp_path, monkeypatch):
+    origin = tmp_path / "origin"
+    _, second_sha = _init_sha256_repo(origin)
+    cache = GitRepoCache(str(origin), tmp_path / "cache")
+
+    class _TruncatedReader:
+        def read(self, obj_sha: str, max_bytes: int | None = None) -> bytes:
+            raise EOFError("short read")
+
+    monkeypatch.setattr(cache, "_reader", lambda: _TruncatedReader())
+    with pytest.raises(RuntimeError, match="incomplete"):
+        cache._all_files(second_sha)

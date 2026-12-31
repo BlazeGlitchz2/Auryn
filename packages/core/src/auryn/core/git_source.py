@@ -456,6 +456,8 @@ class GitRepoCache:
                     head = reader.read(obj_sha, generated.HEAD_BYTES)
                 except KeyError as e:  # a broken object store: an error the CLI reports, not a traceback
                     raise RuntimeError(f"git object {obj_sha} of {path!r} is missing from {self._path}") from e
+                except EOFError as e:
+                    raise RuntimeError(f"git object {obj_sha} of {path!r} is incomplete in {self._path}") from e
                 reason = generated.is_generated(path, head)
                 if reason:
                     skipped.append((path, reason))
