@@ -654,6 +654,25 @@ def _ingest_from_source_inner(
         fast[lang.language] = _run_phase(writer, source, target_sha, lang, lang.sync, "fast", *ctx,
                                          reparsed=reparsed)
 
+    # Record whether `commit_sha` holds a real git commit id or a directory content hash so
+    # 64-character SHA-256 commit ids can be distinguished from SHA-256 tree hashes.
+    commit_kind = "commit" if isinstance(source, GitRepoCache) else "tree"
+    synced_pids = [
+        _project_id(lang.language, project_name, solution_name)
+        for lang, _ in present
+        if lang.language not in cleaned and fast[lang.language][1] is None
+    ]
+    if synced_pids:
+        try:
+            writer.query(
+                "UNWIND $ids AS id MATCH (p:Project {id: id}) "
+                "WHERE p.commit_sha = $sha AND coalesce(p.commit_kind, '') <> $kind "
+                "SET p.commit_kind = $kind",
+                {"ids": synced_pids, "sha": target_sha, "kind": commit_kind},
+            )
+        except Exception:  # noqa: BLE001 -- bookkeeping must not fail an otherwise successful ingest
+            logger.warning("Failed to record commit_kind for %s", project_name, exc_info=True)
+
     # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`. A language with no
     # files left has nothing to analyze.
     to_deepen = [lang for lang, _ in present if lang.is_two_phase() and fast[lang.language][1] is None

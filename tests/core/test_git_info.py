@@ -796,3 +796,83 @@ def test_urlopen_retrying_normalizes_exhausted_transport_drop_to_urlerror(monkey
             git_info.urllib.request.Request("https://api.github.com/x"), timeout=5, retries=2)
     assert isinstance(caught.value.__cause__, http.client.RemoteDisconnected)
 
+
+def test_sync_git_info_supports_sha256_repositories(graph, tmp_path, monkeypatch):
+    import subprocess
+
+    root = tmp_path / "sha256_repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "--object-format=sha256", "-b", "main"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Ada Example"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "ada@example.org"], cwd=root, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/sha256.git"], cwd=root, check=True)
+    (root / "main.py").write_text("def run():\n    return 1\n")
+    subprocess.run(["git", "add", "main.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-m", "initial sha256 commit"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "tag", "-a", "v1", "-m", "release v1"], cwd=root, check=True)
+
+    monkeypatch.setattr(git_info, "_verify_public_github", lambda *_: "main")
+    monkeypatch.setattr(git_info, "_github_metadata", lambda *_: ([], []))
+    monkeypatch.setattr(git_info, "_github_checks", lambda *_: ([], []))
+    monkeypatch.setattr(git_info, "_github_commit_logins", lambda *a, **k: {})
+
+    writer = GraphWriter(graph)
+    writer.merge_nodes([
+        GraphNode("File", {"id": "python://sha256_repo/file/main.py"},
+                  {"id": "python://sha256_repo/file/main.py", "path": "main.py"}),
+    ])
+    first = git_info.sync_git_info(writer, root)
+    assert first["commits"] == 1
+    first_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+    assert len(first_sha) == 64
+    assert git_info._HEX_SHA.match(first_sha)
+    assert _count(graph, "GitCommit") == 1
+    assert graph.ro_query("MATCH (c:GitCommit) RETURN c.sha").result_set == [[first_sha]]
+    assert graph.ro_query("MATCH (t:GitTag {name: 'v1'})-[:TAGS_COMMIT]->(c:GitCommit) RETURN c.sha").result_set == [[first_sha]]
+    assert graph.ro_query("MATCH (b:GitBranch {name: 'main'})-[:POINTS_TO_COMMIT]->(c:GitCommit) RETURN c.sha").result_set == [[first_sha]]
+
+    assert graph.ro_query(
+        "MATCH (:GitCommit {sha: $sha})-[e:CHANGED]->(f:File) RETURN f.path, e.change_type",
+        {"sha": first_sha},
+    ).result_set == [["main.py", "A"]]
+
+    # Second run is incremental and skips unchanged refs.
+    assert git_info.sync_git_info(writer, root)["commits"] == 0
+
+    (root / "main.py").write_text("def run():\n    return 2\n")
+    subprocess.run(["git", "add", "main.py"], cwd=root, check=True)
+    # Include \x1e (record separator), a wrapped subject line, and a non-UTF-8 author byte.
+    import os
+    env = {
+        **os.environb,
+        b"GIT_AUTHOR_NAME": b"Jos\xe9",
+        b"GIT_AUTHOR_EMAIL": b"jose@example.org",
+        b"GIT_COMMITTER_NAME": b"Ada Example",
+        b"GIT_COMMITTER_EMAIL": b"ada@example.org",
+    }
+    subprocess.run(
+        ["git", "commit", "-F", "-"],
+        cwd=root,
+        input=b"second sha256 commit\ncontinuation line\n\nbody\x1eafter-rs\n",
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    second_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+    blob_sha = subprocess.run(["git", "rev-parse", "HEAD:main.py"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "tag", "-a", "blob-tag", "-m", "points at blob", blob_sha], cwd=root, check=True)
+    second = git_info.sync_git_info(writer, root)
+    assert second["commits"] == 1
+    assert _count(graph, "GitCommit") == 2
+    assert graph.ro_query(
+        "MATCH (c:GitCommit {sha: $sha}) RETURN c.summary, c.message",
+        {"sha": second_sha},
+    ).result_set == [["second sha256 commit", "second sha256 commit\ncontinuation line\n\nbody\x1eafter-rs"]]
+    assert graph.ro_query(
+        "MATCH (c:GitCommit {sha: $sha})-[:PARENT_COMMIT]->(p:GitCommit) RETURN p.sha",
+        {"sha": second_sha},
+    ).result_set == [[first_sha]]
+    assert graph.ro_query(
+        "MATCH (b:GitBranch {name: 'main'})-[:POINTS_TO_COMMIT]->(c:GitCommit) RETURN c.sha"
+    ).result_set == [[second_sha]]
+    assert graph.ro_query("MATCH (t:GitTag {name: 'blob-tag'}) RETURN count(t)").result_set == [[0]]
