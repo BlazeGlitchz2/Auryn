@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -241,6 +242,12 @@ def _list_refs(repo_dir: str) -> list[tuple[str, str]]:
         refname, objtype, objname, peeled_type, peeled_name = parts
         if objtype == "tag" and peeled_type == "commit":
             target = peeled_name
+        elif objtype == "tag" and peeled_type == "tag":
+            peeled = subprocess.run(
+                ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", f"{objname}^{{commit}}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+            )
+            target = peeled.stdout.decode("utf-8", "replace").strip() if peeled.returncode == 0 else ""
         elif objtype == "commit":
             target = objname
         else:
@@ -267,6 +274,41 @@ def _first_summary_line(message: str) -> str:
     return ""
 
 
+def _load_shallow_commits(repo_dir: str) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "rev-parse", "--git-path", "shallow"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+    )
+    if proc.returncode != 0:
+        return set()
+    shallow_path = proc.stdout.decode("utf-8", "replace").strip()
+    if not shallow_path:
+        return set()
+    if not os.path.isabs(shallow_path):
+        shallow_path = os.path.join(repo_dir, shallow_path)
+    try:
+        with open(shallow_path, encoding="utf-8") as fh:
+            return {line.strip() for line in fh if line.strip()}
+    except OSError:
+        return set()
+
+
+def _raw_commit_parents(repo_dir: str, sha: str) -> tuple[str, ...]:
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "cat-file", "commit", sha],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+    )
+    if proc.returncode != 0:
+        return ()
+    parents: list[str] = []
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        if not line:
+            break
+        if line.startswith("parent "):
+            parents.append(line[7:].strip())
+    return tuple(parents)
+
+
 def _iter_commits(repo_dir: str, revspec: str) -> list[_CommitRecord]:
     """Read commits for `revspec` via NUL-delimited `git log -z` (supports SHA-1 and SHA-256)."""
     from auryn.core.git_source import refuse_option_like
@@ -274,20 +316,25 @@ def _iter_commits(repo_dir: str, revspec: str) -> list[_CommitRecord]:
     if revspec != "--all":
         refuse_option_like(revspec)
     proc = subprocess.run(
-        ["git", "-C", repo_dir, "log", "-z",
+        ["git", "-C", repo_dir, "log", "--no-show-signature", "-z",
          "--format=%H%x00%P%x00%aI%x00%cI%x00%an%x00%ae%x00%cn%x00%ce%x00%B",
          revspec],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=_clean_git_env(),
     )
+    shallow_shas = _load_shallow_commits(repo_dir)
     tokens = proc.stdout.decode("utf-8", "replace").split("\0")
     records: list[_CommitRecord] = []
     # Each commit emits exactly 9 NUL-separated fields, terminated by one trailing empty token.
     for i in range(0, len(tokens) - 8, 9):
         sha, parents, authored_at, committed_at, a_name, a_email, c_name, c_email, raw_msg = tokens[i:i + 9]
+        hexsha = sha.strip()
+        parsed_parents = tuple(p for p in parents.split() if p)
+        if not parsed_parents and hexsha in shallow_shas:
+            parsed_parents = _raw_commit_parents(repo_dir, hexsha)
         message = raw_msg.strip()
         records.append(_CommitRecord(
-            hexsha=sha.strip(),
-            parents=tuple(p for p in parents.split() if p),
+            hexsha=hexsha,
+            parents=parsed_parents,
             authored_at=authored_at.strip(),
             committed_at=committed_at.strip(),
             author_name=a_name,
@@ -313,7 +360,8 @@ def _batch_commit_file_changes(repo: git.Repo, commits: list[_CommitRecord]) -> 
     for start in range(0, len(commits), chunk_size):
         batch = commits[start:start + chunk_size]
         output = subprocess.run(
-            ["git", "-C", repo.working_tree_dir or repo.git_dir, "log", "--no-walk=unsorted",
+            ["git", "-C", repo.working_tree_dir or repo.git_dir, "log", "--no-show-signature",
+             "--no-walk=unsorted",
              "--root", "--diff-merges=first-parent", "--no-renames",
              "--format=%x1e%H%x00%P", "--name-status", "-z",
              *(commit.hexsha for commit in batch)],

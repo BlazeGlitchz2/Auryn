@@ -876,3 +876,97 @@ def test_sync_git_info_supports_sha256_repositories(graph, tmp_path, monkeypatch
         "MATCH (b:GitBranch {name: 'main'})-[:POINTS_TO_COMMIT]->(c:GitCommit) RETURN c.sha"
     ).result_set == [[second_sha]]
     assert graph.ro_query("MATCH (t:GitTag {name: 'blob-tag'}) RETURN count(t)").result_set == [[0]]
+
+
+def test_list_refs_peels_nested_annotated_tags(tmp_path) -> None:
+    import subprocess
+
+    def _run_git(cwd, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    root = tmp_path / "nested-tag-repo"
+    root.mkdir()
+    _run_git(root, "init", "-b", "main")
+    _run_git(root, "config", "user.name", "Ada")
+    _run_git(root, "config", "user.email", "ada@example.org")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _run_git(root, "add", ".")
+    _run_git(root, "commit", "-m", "initial")
+    head = _run_git(root, "rev-parse", "HEAD")
+    _run_git(root, "tag", "-a", "inner", "-m", "inner tag", head)
+    _run_git(root, "tag", "-a", "outer", "-m", "outer tag", "inner")
+
+    refs = dict(git_info._list_refs(str(root)))
+    assert refs["refs/tags/inner"] == head
+    assert refs["refs/tags/outer"] == head
+
+
+def test_iter_commits_ignores_show_signature_config(tmp_path) -> None:
+    import subprocess
+
+    def _run_git(cwd, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    root = tmp_path / "sig-repo"
+    root.mkdir()
+    _run_git(root, "init", "-b", "main")
+    _run_git(root, "config", "user.name", "Ada")
+    _run_git(root, "config", "user.email", "ada@example.org")
+    _run_git(root, "config", "log.showSignature", "true")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _run_git(root, "add", ".")
+    _run_git(root, "commit", "-m", "initial")
+    head = _run_git(root, "rev-parse", "HEAD")
+
+    commits = git_info._iter_commits(str(root), "--all")
+    assert [c.hexsha for c in commits] == [head]
+
+
+def test_iter_commits_preserves_shallow_boundary_parents(tmp_path) -> None:
+    import subprocess
+
+    def _run_git(cwd, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _run_git(origin, "init", "-b", "main")
+    _run_git(origin, "config", "user.name", "Ada")
+    _run_git(origin, "config", "user.email", "ada@example.org")
+    (origin / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _run_git(origin, "add", ".")
+    _run_git(origin, "commit", "-m", "first")
+    first = _run_git(origin, "rev-parse", "HEAD")
+    (origin / "a.py").write_text("x = 2\n", encoding="utf-8")
+    _run_git(origin, "add", ".")
+    _run_git(origin, "commit", "-m", "second")
+    second = _run_git(origin, "rev-parse", "HEAD")
+
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth=1", f"file://{origin}", str(shallow)],
+        check=True,
+        capture_output=True,
+    )
+    commits = git_info._iter_commits(str(shallow), "--all")
+    assert len(commits) == 1
+    assert commits[0].hexsha == second
+    assert commits[0].parents == (first,)
