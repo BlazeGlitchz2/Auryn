@@ -907,6 +907,56 @@ def test_global_qualified_receiver_bypasses_nested_and_namespace_types():
     assert calls == [(run_id, global_work_id)]
 
 
+def test_global_qualified_base_ref_bypasses_nested_type(tmp_path):
+    from auryn.ingestors.csharp.file_parser import parse_file
+
+    src = """
+public class Base {}
+namespace Acme {
+    public class Outer {
+        public class Base {}
+        public class Derived : global::Base {}
+    }
+}
+"""
+    cs_path = tmp_path / "a.cs"
+    cs_path.write_text(src, encoding="utf-8")
+    raw = parse_file(cs_path)
+    items = _resolve([raw])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    global_base_id = next(
+        n.key["id"] for n in _nodes(items, "Class")
+        if n.properties["name"] == "Base" and ".class.outer." not in n.key["id"]
+    )
+    assert extends == [(derived_id, global_base_id)]
+
+
+def test_class_nested_type_search_skips_implemented_interfaces():
+    top_base = RawType(kind="Class", name="Base", namespace="Acme")
+    iface = RawType(
+        kind="Interface",
+        name="I",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    type_b = RawType(
+        kind="Class",
+        name="B",
+        namespace="Acme",
+        base_refs=["I"],
+        nested_types=[RawType(kind="Class", name="Derived", namespace="Acme", base_refs=["Base"])],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_base, iface, type_b])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    top_base_id = next(
+        n.key["id"] for n in _nodes(items, "Class")
+        if n.properties["name"] == "Base" and ".interface.i." not in n.key["id"]
+    )
+    assert extends == [(derived_id, top_base_id)]
+
+
 def test_inherited_nested_base_beats_namespace_level_type():
     top_base = RawType(kind="Class", name="Base", namespace="Acme")
     type_a = RawType(

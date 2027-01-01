@@ -986,6 +986,8 @@ def _inherited_nested_matches(
                 base = base_matches[0]
                 if base.type_id in seen_bases or base.type_id in visited_parents:
                     continue
+                if owner.kind != "Interface" and base.kind == "Interface":
+                    continue
                 seen_bases.add(base.type_id)
                 next_level.append(base)
         found = [
