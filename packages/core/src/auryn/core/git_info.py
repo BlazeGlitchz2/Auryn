@@ -267,6 +267,13 @@ def _is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
     ).returncode == 0
 
 
+def _iso_date(value: str) -> str:
+    """`%aI`/`%cI` as GitPython's `isoformat()` wrote it: git writes UTC as `Z`, Python as `+00:00`.
+    One form, so commits synced before and after this reader compare and sort alike."""
+    value = value.strip()
+    return value[:-1] + "+00:00" if value.endswith("Z") else value
+
+
 def _first_summary_line(message: str) -> str:
     for line in message.split("\n"):
         if line.strip():
@@ -335,13 +342,13 @@ def _iter_commits(repo_dir: str, revspec: str) -> list[_CommitRecord]:
         records.append(_CommitRecord(
             hexsha=hexsha,
             parents=parsed_parents,
-            authored_at=authored_at.strip(),
-            committed_at=committed_at.strip(),
+            authored_at=_iso_date(authored_at),
+            committed_at=_iso_date(committed_at),
             author_name=a_name,
             author_email=a_email,
             committer_name=c_name,
             committer_email=c_email,
-            summary=_first_summary_line(message),
+            summary=_first_summary_line(raw_msg),
             message=message,
         ))
     return records

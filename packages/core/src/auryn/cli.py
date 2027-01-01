@@ -2299,7 +2299,7 @@ def _graph_at(graph, project, head: str | None) -> bool:
     shas = {
         sha
         for pid, sha, kind in graph.ro_query(
-            "MATCH (p:Project) RETURN p.id, p.commit_sha, p.commit_kind"
+            "MATCH (p:Project) RETURN p.id, p.commit_sha, p._commit_kind"
         ).result_set
         if test_impact.in_project(pid, project) and impact.is_commit_sha(sha, kind)
     }

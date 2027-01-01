@@ -267,7 +267,7 @@ def is_commit_sha(sha: str | None, kind: str | None = None) -> bool:
     """Whether a Project's `commit_sha` records a git commit id rather than a directory hash.
 
     A directory ingest stores a 64-character SHA-256 content hash in the same property as a
-    SHA-256 git commit id, so 64-character values only count when `commit_kind == "commit"`.
+    SHA-256 git commit id, so 64-character values only count when `_commit_kind == "commit"`.
     """
     if not sha:
         return False
@@ -280,7 +280,7 @@ def _projects(graph) -> dict[str, _Project]:
     """The graph's projects by id."""
     projects = {}
     for pid, name, uri, base, dirty, sha, kind in graph.ro_query(
-        "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri, p.base_commit, p.dirty_paths, p.commit_sha, p.commit_kind"
+        "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri, p.base_commit, p.dirty_paths, p.commit_sha, p._commit_kind"
     ).result_set:
         if not pid:
             continue

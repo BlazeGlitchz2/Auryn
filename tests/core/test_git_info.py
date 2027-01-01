@@ -1006,3 +1006,20 @@ def test_raw_commit_parents_ignores_unicode_line_separators_in_headers(tmp_path)
     second = _run_git(origin, "rev-parse", "HEAD")
 
     assert git_info._raw_commit_parents(str(origin), second) == (first,)
+
+
+def test_iter_commits_writes_utc_dates_as_gitpython_did(tmp_path) -> None:
+    """git writes a UTC `%aI` as `Z`; earlier syncs (GitPython's `isoformat()`) wrote `+00:00`."""
+    import os
+    import subprocess
+
+    root = tmp_path / "r"
+    root.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_DATE": "2020-01-01T10:00:00+0000",
+           "GIT_COMMITTER_DATE": "2020-01-01T10:00:00+0530"}
+    for args in (["init", "-q"], ["-c", "user.name=A", "-c", "user.email=a@x", "commit", "-q",
+                                  "--allow-empty", "-m", "m"]):
+        subprocess.run(["git", *args], cwd=root, check=True, env=env)
+    (commit,) = git_info._iter_commits(str(root), "--all")
+    assert commit.authored_at == "2020-01-01T10:00:00+00:00"
+    assert commit.committed_at == "2020-01-01T10:00:00+05:30"

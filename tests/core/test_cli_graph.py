@@ -903,13 +903,13 @@ def test_graph_at_handles_sha256_commits_without_confusing_tree_hashes(graph):
     assert not _graph_at(graph, "p", sha1_new)
     assert _graph_at(graph, "p", sha1_old)
 
-    graph.query("MATCH (p:Project) SET p.commit_sha=$s, p.commit_kind='commit'", {"s": sha256_old})
+    graph.query("MATCH (p:Project) SET p.commit_sha=$s, p._commit_kind='commit'", {"s": sha256_old})
     assert not _graph_at(graph, "p", sha256_new)
     assert _graph_at(graph, "p", sha256_old)
 
-    graph.query("MATCH (p:Project) SET p.commit_sha=$s, p.commit_kind='tree'", {"s": sha256_old})
+    graph.query("MATCH (p:Project) SET p.commit_sha=$s, p._commit_kind='tree'", {"s": sha256_old})
     assert _graph_at(graph, "p", sha256_new)
-    graph.query("MATCH (p:Project) SET p.commit_sha=$s REMOVE p.commit_kind", {"s": sha256_old})
+    graph.query("MATCH (p:Project) SET p.commit_sha=$s REMOVE p._commit_kind", {"s": sha256_old})
     assert _graph_at(graph, "p", sha256_new)
 
 

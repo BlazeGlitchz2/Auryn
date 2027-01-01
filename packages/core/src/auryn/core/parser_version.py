@@ -190,24 +190,30 @@ def no_delta(stats) -> bool:
         "edges_removed"))
 
 
+COMMIT_KIND = "_commit_kind"
+
+
 def record_commit_kind(
     writer,
     project_ids: list[str],
     commit_sha: str | None,
     commit_kind: str,
 ) -> None:
-    """Record whether `commit_sha` is a git commit id or a directory content hash."""
-    if not project_ids or not commit_sha:
+    """Record on the Projects whether their 64-character `commit_sha` is a SHA-256 git commit id
+    ("commit") or a folder's SHA-256 content hash ("tree"): hidden bookkeeping (`_commit_kind`). A
+    40-character value is always a SHA-1 commit, so a SHA-1 repository's sync writes nothing here.
+    Read first, so a sync that changes nothing writes nothing."""
+    if not project_ids or not commit_sha or len(commit_sha) != 64:
         return
+    params = {"ids": project_ids, "sha": commit_sha, "kind": commit_kind}
+    match = (f"UNWIND $ids AS id MATCH (p:Project {{id: id}}) "
+             f"WHERE p.commit_sha = $sha AND coalesce(p.{COMMIT_KIND}, '') <> $kind ")
     try:
-        writer.query(
-            "UNWIND $ids AS id MATCH (p:Project {id: id}) "
-            "WHERE p.commit_sha = $sha AND coalesce(p.commit_kind, '') <> $kind "
-            "SET p.commit_kind = $kind",
-            {"ids": project_ids, "sha": commit_sha, "kind": commit_kind},
-        )
+        stale = [pid for (pid,) in writer.ro_query(match + "RETURN p.id", params).result_set]
+        if stale:
+            writer.query(match + f"SET p.{COMMIT_KIND} = $kind", {**params, "ids": stale})
     except Exception:  # noqa: BLE001 -- bookkeeping must not fail an otherwise successful sync
-        log.warning("Failed to record commit_kind for %s", project_ids, exc_info=True)
+        log.warning("Failed to record %s for %s", COMMIT_KIND, project_ids, exc_info=True)
 
 
 def standalone(writer, language: str, project_id: str, run: Callable[[], object], deep_runs: bool = True):
