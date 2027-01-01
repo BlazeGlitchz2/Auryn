@@ -916,6 +916,7 @@ def _receiver_type_candidates(
     enclosing_entry: _TypeEntry | None = None,
     entries_by_id: dict[str, _TypeEntry] | None = None,
     include_self_nested: bool = False,
+    _visited_parents: frozenset[str] = frozenset(),
 ) -> list[_TypeEntry] | None:
     """The project types a receiver's simple type name can denote -- the C# lookup order
     approximated, level by level: the caller's own namespace, then each enclosing one nearest
@@ -931,11 +932,19 @@ def _receiver_type_candidates(
         return []
     if enclosing_entry is not None and entries_by_id is not None:
         parent_id = enclosing_entry.type_id if include_self_nested else enclosing_entry.parent_type_id
-        while parent_id is not None:
+        visited = _visited_parents
+        while parent_id is not None and parent_id not in visited:
+            visited = visited | {parent_id}
             nested = [m for m in matches if m.parent_type_id == parent_id]
             if nested:
                 return _distinct(nested)
             parent = entries_by_id.get(parent_id)
+            if parent is not None:
+                inherited = _inherited_nested_matches(
+                    parent, matches, type_index, entries_by_id, visited,
+                )
+                if inherited:
+                    return _distinct(inherited)
             parent_id = parent.parent_type_id if parent is not None else None
     external_namespaces = set(bcl.TYPE_NAMESPACES.get(name, ()))
     for namespace in (*_namespace_chain(from_namespace), ""):
@@ -952,6 +961,45 @@ def _receiver_type_candidates(
     return [] if external_imported else _distinct(matches)
 
 
+def _inherited_nested_matches(
+    owner: _TypeEntry,
+    matches: list[_TypeEntry],
+    type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry],
+    visited_parents: frozenset[str],
+) -> list[_TypeEntry]:
+    """Direct nested declarations matching `matches` inherited from `owner`'s base types."""
+    seen_bases: set[str] = {owner.type_id}
+    queue: list[_TypeEntry] = [owner]
+    while queue:
+        current = queue.pop(0)
+        next_level: list[_TypeEntry] = []
+        for part in _parts(current, type_index):
+            for ref in part.raw_type.base_refs or part.raw_type.base_list:
+                _, base_matches = _resolve_type(
+                    ref, part.scope, part.namespace, type_index,
+                    enclosing_entry=part, entries_by_id=entries_by_id,
+                    _visited_parents=visited_parents,
+                )
+                if base_matches is None or len(base_matches) != 1:
+                    continue
+                base = base_matches[0]
+                if base.type_id in seen_bases or base.type_id in visited_parents:
+                    continue
+                seen_bases.add(base.type_id)
+                next_level.append(base)
+        found = [
+            m
+            for base in next_level
+            for m in matches
+            if m.parent_type_id == base.type_id
+        ]
+        if found:
+            return found
+        queue.extend(next_level)
+    return []
+
+
 def _distinct(entries: list[_TypeEntry]) -> list[_TypeEntry]:
     return sorted({m.type_id: m for m in entries}.values(), key=lambda m: m.type_id)
 
@@ -966,6 +1014,7 @@ def _project_types_for(
     entries_by_id: dict[str, _TypeEntry] | None = None,
     segment_arities: list[int | None] | None = None,
     include_self_nested: bool = False,
+    _visited_parents: frozenset[str] = frozenset(),
 ) -> list[_TypeEntry] | None:
     """The project types a normalized (alias-expanded) receiver type name denotes (None:
     ambiguous with a visible external type). A simple name goes through the lookup order of
@@ -978,6 +1027,7 @@ def _project_types_for(
             type_name, type_index, from_namespace, scope, arity,
             enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
             include_self_nested=include_self_nested,
+            _visited_parents=_visited_parents,
         )
     simple = type_name.rsplit(".", 1)[-1]
     reachable = {type_name} | {
@@ -1345,6 +1395,7 @@ def _resolve_type(
     type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]],
     *, enclosing_entry: _TypeEntry | None = None, entries_by_id: dict[str, _TypeEntry] | None = None,
     include_self_nested: bool = False,
+    _visited_parents: frozenset[str] = frozenset(),
 ) -> tuple[str, list[_TypeEntry] | None]:
     """A declared type text, read in `scope`/`namespace` -> (name, project types it denotes).
 
@@ -1357,14 +1408,18 @@ def _resolve_type(
     come from _project_types_for (None: ambiguous with a visible external type)."""
     name = _normalize_type(type_text)
     stripped_text = _strip_comments(type_text)
+    is_global = stripped_text.lstrip().startswith("global::")
+    used_alias = False
     arity = _generic_arity(stripped_text)
     segment_arities = _segment_arities(stripped_text) if "." in name else None
-    if scope is not None and name:
+    if scope is not None and name and not is_global:
         head, _, rest = name.partition(".")
         target = scope.aliases.get(head)
         if target is not None:
+            used_alias = True
             name = _expand_alias(name, scope.aliases)
             stripped_target = _strip_comments(target)
+            is_global = stripped_target.lstrip().startswith("global::")
             if not rest:
                 arity = _generic_arity(stripped_target)
                 segment_arities = _segment_arities(stripped_target) if "." in name else None
@@ -1376,10 +1431,16 @@ def _resolve_type(
     if name == "dynamic":
         return name, []
     project_types = _project_types_for(
-        name, type_index, namespace, scope, arity,
-        enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+        name,
+        type_index,
+        "" if is_global else namespace,
+        None if is_global else scope,
+        arity,
+        enclosing_entry=None if (is_global or used_alias) else enclosing_entry,
+        entries_by_id=entries_by_id,
         segment_arities=segment_arities,
-        include_self_nested=include_self_nested,
+        include_self_nested=False if (is_global or used_alias) else include_self_nested,
+        _visited_parents=_visited_parents,
     )
     text = stripped_text.strip()
     if text.endswith("?") and not text.rstrip("?").rstrip().endswith("]"):

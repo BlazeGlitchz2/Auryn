@@ -865,3 +865,107 @@ def test_multiline_qualified_base_name_normalizes_whitespace():
     derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
     base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Base")
     assert extends == [(derived_id, base_id)]
+
+
+def test_global_qualified_receiver_bypasses_nested_and_namespace_types():
+    global_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    container = RawType(
+        kind="Class",
+        name="Container",
+        namespace="Acme",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Acme",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            )
+        ],
+        methods=[
+            RawMethod(
+                name="Run",
+                kind="ORDINARY",
+                accessibility="public",
+                modifiers=["public"],
+                return_type="void",
+                calls=[RawCall(name="Work", receiver="svc", receiver_local=True, receiver_type="global::Service")],
+            )
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[global_service, container])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    run_id = next(n.key["id"] for n in _nodes(items, "Method") if ".class.container.method.run" in n.key["id"])
+    global_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container." not in n.key["id"] and n.properties["name"] == "Work"
+    )
+    assert calls == [(run_id, global_work_id)]
+
+
+def test_inherited_nested_base_beats_namespace_level_type():
+    top_base = RawType(kind="Class", name="Base", namespace="Acme")
+    type_a = RawType(
+        kind="Class",
+        name="A",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    type_b = RawType(
+        kind="Class",
+        name="B",
+        namespace="Acme",
+        base_refs=["A"],
+        nested_types=[RawType(kind="Class", name="Derived", namespace="Acme", base_refs=["Base"])],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_base, type_a, type_b])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    inherited_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.a.class.base"))
+    type_a_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "A")
+    type_b_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "B")
+    assert set(extends) == {(type_b_id, type_a_id), (derived_id, inherited_base_id)}
+
+
+def test_using_alias_ignores_caller_enclosing_nested_type():
+    global_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    container = RawType(
+        kind="Class",
+        name="Container",
+        namespace="Acme",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Acme",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            )
+        ],
+        methods=[
+            RawMethod(
+                name="Run",
+                kind="ORDINARY",
+                accessibility="public",
+                modifiers=["public"],
+                return_type="void",
+                calls=[RawCall(name="Work", receiver="svc", receiver_local=True, receiver_type="S")],
+            )
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", using_aliases={"S": "Service"}, types=[global_service, container])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    run_id = next(n.key["id"] for n in _nodes(items, "Method") if ".class.container.method.run" in n.key["id"])
+    global_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container." not in n.key["id"] and n.properties["name"] == "Work"
+    )
+    assert calls == [(run_id, global_work_id)]
