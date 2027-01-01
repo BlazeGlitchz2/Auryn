@@ -367,13 +367,12 @@ def _compute_controller_like(entries: list[_TypeEntry], type_index: dict[str, li
     for entry in entries:
         if entry.kind == "Interface":
             continue
-        for base_name in entry.raw_type.base_list:
-            if _classify_base_entry(base_name, type_index) != "EXTENDS":
+        for ref in entry.raw_type.base_refs or entry.raw_type.base_list:
+            _, matches = _resolve_type(ref, entry.scope, entry.namespace, type_index)
+            if matches is None or len(matches) != 1 or matches[0].kind == "Interface":
                 continue
-            target = _resolve_target(base_name, type_index, entry.namespace)
-            if target is not None:
-                parent_of[entry.type_id] = target.type_id
-                break
+            parent_of[entry.type_id] = matches[0].type_id
+            break
 
     controller_like: set[str] = set()
     for entry in entries:
@@ -637,11 +636,12 @@ def _emit_extends_implements(
     entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], final_label_by_type_id: dict[str, str]
 ) -> Iterator[GraphEdge]:
     from_label = final_label_by_type_id[entry.type_id]
-    for base_name in entry.raw_type.base_list:
-        rel_type = "EXTENDS" if entry.kind == "Interface" else _classify_base_entry(base_name, type_index)
-        target = _resolve_target(base_name, type_index, entry.namespace)
-        if target is None:
-            continue  # external/BCL base -- no node of ours to point to
+    for ref in entry.raw_type.base_refs or entry.raw_type.base_list:
+        _, matches = _resolve_type(ref, entry.scope, entry.namespace, type_index)
+        if matches is None or len(matches) != 1:
+            continue  # external/BCL or ambiguous base -- no single node of ours to point to
+        target = matches[0]
+        rel_type = "EXTENDS" if entry.kind == "Interface" or target.kind != "Interface" else "IMPLEMENTS"
         to_label = final_label_by_type_id[target.type_id]
         yield GraphEdge(rel_type, from_label, {"id": entry.type_id}, to_label, {"id": target.type_id})
 

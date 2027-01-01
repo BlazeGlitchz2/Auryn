@@ -81,6 +81,41 @@ def test_object_implements_interface():
     assert ("p.class.registry", "p.interface.named") in _edges(edges, "IMPLEMENTS")
 
 
+def test_extends_implements_uses_generic_arity():
+    """#1339: a generic base resolves by arity, never to a same-named non-generic type."""
+    _, edges = _resolve({
+        "p/Types.kt": (
+            "package p\n"
+            "interface IBar\n"
+            "interface IBar<T>\n"
+            "open class Base\n"
+            "open class Base<T>\n"
+            "class Foo<T> : Base<T>(), IBar<T>\n"
+            "class Bar : Base(), IBar\n"
+        ),
+    })
+    assert set(_edges(edges, "IMPLEMENTS")) == {
+        ("p.class.foo`1", "p.interface.ibar`1"),
+        ("p.class.bar", "p.interface.ibar"),
+    }
+    assert set(_edges(edges, "EXTENDS")) == {
+        ("p.class.foo`1", "p.class.base`1"),
+        ("p.class.bar", "p.class.base"),
+    }
+
+
+def test_generic_arity_rejects_malformed_generic_text():
+    assert resolution._generic_arity("Base<") is None
+    assert resolution._generic_arity("Base<T") is None
+    assert resolution._generic_arity("Base<T>>") is None
+    assert resolution._generic_arity("Base<>") is None
+    assert resolution._generic_arity("Base<T,>") is None
+    assert resolution._generic_arity("Base") == 0
+    assert resolution._generic_arity("Base<T>") == 1
+    assert resolution._generic_arity("Map<K, List<V>>") == 2
+    assert resolution._generic_arity("Outer<T>.Inner") == 0
+
+
 def test_depends_on_param_return_and_field_types():
     _, edges = _resolve({
         "p/Store.kt": "package p\nclass Store",

@@ -66,6 +66,25 @@ def test_unresolved_base_falls_back_to_naming_convention_and_emits_no_edge():
     assert _edges(items, "IMPLEMENTS") == []
 
 
+def test_base_type_match_includes_generic_arity():
+    """#1339: `Foo<T> : IBar<T>` links IMPLEMENTS to `IBar`1, never to a same-named non-generic IBar."""
+    plain = RawType(kind="Interface", name="IBar", namespace="Acme")
+    generic = RawType(kind="Interface", name="IBar", namespace="Acme", type_parameters=["T"])
+    generic_impl = RawType(
+        kind="Class", name="Foo", namespace="Acme", type_parameters=["T"],
+        base_list=["IBar"], base_refs=["IBar<T>"],
+    )
+    plain_impl = RawType(kind="Class", name="Bar", namespace="Acme", base_list=["IBar"], base_refs=["IBar"])
+    items = _resolve([RawFile(path="a.cs", types=[plain, generic, generic_impl, plain_impl])])
+
+    targets = {e.from_key["id"]: e.to_key["id"] for e in _edges(items, "IMPLEMENTS")}
+    assert targets == {
+        "csharp://demo/ns/acme.class.foo`1": "csharp://demo/ns/acme.interface.ibar`1",
+        "csharp://demo/ns/acme.class.bar": "csharp://demo/ns/acme.interface.ibar",
+    }
+    assert _edges(items, "EXTENDS") == []
+
+
 def test_interface_base_list_is_always_extends_even_when_name_says_otherwise():
     parent = RawType(kind="Interface", name="IParent", namespace="Acme")
     child = RawType(kind="Interface", name="IChild", namespace="Acme", base_list=["IParent"])
