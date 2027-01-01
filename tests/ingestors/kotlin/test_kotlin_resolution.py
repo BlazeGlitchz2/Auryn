@@ -862,3 +862,11 @@ def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
         "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "annotated": client, "escaped": client, "arrow": client, "qualified": client,
     }.items())
     assert ("app.fn.list(mutablelist<client>)", "model.class.client") in _edges(edges, "DEPENDS_ON")
+
+
+def test_base_ref_preserves_line_comment_boundary_from_parser():
+    _, edges = _resolve({
+        "Base.kt": "open class Base\nopen class Base<T>\n",
+        "Child.kt": "class Child : Base<String // note\n>()\n",
+    })
+    assert list(_edges(edges, "EXTENDS")) == [("~.class.child", "~.class.base`1")]

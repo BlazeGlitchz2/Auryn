@@ -101,6 +101,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def type_text(node) -> str:
         return " ".join(txt(node).split()) if node is not None else ""
 
+    def base_type_text(node) -> str:
+        return txt(node).strip() if node is not None else ""
+
     def type_node_of(node):
         return next((c for c in node.children if c.type in _TYPE_NODES), None)
 
@@ -164,18 +167,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 type_node = next((c for c in child.children if c.type == "user_type"), None)
                 if nm and superclass is None:
                     superclass = nm
-                    superclass_ref = type_text(type_node) or None
+                    superclass_ref = base_type_text(type_node) or None
             elif child.type in ("user_type", "nullable_type"):  # `Named` -> an interface
                 nm = simple_type_name(child)
                 if nm:
                     interfaces.append(nm)
-                    interface_refs.append(type_text(child))
+                    interface_refs.append(base_type_text(child))
             elif child.type == "explicit_delegation":  # `I by impl` -> I is an interface
                 type_node = type_node_of(child)
                 nm = simple_type_name(type_node)
                 if nm:
                     interfaces.append(nm)
-                    interface_refs.append(type_text(type_node))
+                    interface_refs.append(base_type_text(type_node))
         return superclass, interfaces, superclass_ref, interface_refs
 
     def parameters(fvp) -> list[RawParameter]:

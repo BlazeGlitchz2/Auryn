@@ -543,3 +543,155 @@ def test_httpclient_call_materializes_route_keyed_endpoint():
     assert len(calls_api) == 1 and calls_api[0].to_key["id"] == "extern://http/GET:/api/widgets/5"
     # no spurious CALLS to a GetAsync placeholder for the HTTP call
     assert not _edges(items, "CALLS")
+
+
+def test_namespace_lookup_ignores_unrelated_nested_types():
+    base = RawType(kind="Class", name="Base", namespace="Acme")
+    unrelated_outer = RawType(
+        kind="Class",
+        name="Z",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(kind="Class", name="Derived", namespace="Acme", base_list=["Base"])
+
+    items = _resolve([RawFile(path="a.cs", types=[base, unrelated_outer, derived])])
+
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    base_id = next(
+        n.key["id"] for n in _nodes(items, "Class")
+        if n.properties["name"] == "Base" and ".class.z." not in n.key["id"]
+    )
+    assert extends == [(derived_id, base_id)]
+
+
+def test_qualified_base_matches_enclosing_generic_arity():
+    plain_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    generic_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        type_parameters=["T"],
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(
+        kind="Class",
+        name="Derived",
+        namespace="Acme",
+        base_refs=["Outer.Base"],
+    )
+    derived_generic = RawType(
+        kind="Class",
+        name="DerivedGeneric",
+        namespace="Acme",
+        base_refs=["Outer<int>.Base"],
+    )
+
+    items = _resolve([RawFile(path="a.cs", types=[plain_outer, generic_outer, derived, derived_generic])])
+
+    extends = {(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")}
+    id_by_name = {n.properties["name"]: n.key["id"] for n in _nodes(items, "Class") if n.properties["name"].startswith("Derived")}
+    plain_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer.class.base"))
+    generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
+    assert extends == {
+        (id_by_name["Derived"], plain_base_id),
+        (id_by_name["DerivedGeneric"], generic_base_id),
+    }
+
+
+def test_aliased_generic_outer_matches_enclosing_arity():
+    plain_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    generic_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        type_parameters=["T"],
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(
+        kind="Class",
+        name="Derived",
+        namespace="App",
+        base_refs=["GOuter.Base"],
+    )
+    items = _resolve([
+        RawFile(path="defs.cs", types=[plain_outer, generic_outer]),
+        RawFile(path="use.cs", using_aliases={"GOuter": "Acme.Outer<int>"}, types=[derived]),
+    ])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
+    assert extends == [(derived_id, generic_base_id)]
+
+
+def test_nested_base_call_resolution_uses_enclosing_type_not_top_level_same_name():
+    top_base = RawType(
+        kind="Class",
+        name="Base",
+        namespace="Acme",
+        methods=[RawMethod(name="M", kind="ORDINARY", accessibility="public", return_type="void")],
+    )
+    outer = RawType(
+        kind="Class",
+        name="A",
+        namespace="Acme",
+        nested_types=[
+            RawType(kind="Class", name="Base", namespace="Acme"),
+            RawType(
+                kind="Class",
+                name="Derived",
+                namespace="Acme",
+                base_list=["Base"],
+                methods=[
+                    RawMethod(
+                        name="Run",
+                        kind="ORDINARY",
+                        accessibility="public",
+                        return_type="void",
+                        calls=[RawCall(name="M")],
+                    )
+                ],
+            ),
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_base, outer])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    assert not any(to_id.endswith(".class.base.method.m()") and ".class.a." not in to_id for _, to_id in calls)
+
+
+def test_commented_qualified_generic_base_matches_enclosing_arity():
+    plain_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    generic_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        type_parameters=["T"],
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(
+        kind="Class",
+        name="Derived",
+        namespace="Acme",
+        base_refs=["Outer<int /* , */> /* . */ .Base"],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[plain_outer, generic_outer, derived])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
+    assert extends == [(derived_id, generic_base_id)]
