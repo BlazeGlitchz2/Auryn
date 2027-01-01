@@ -138,11 +138,13 @@ class _FileScope:
 
 @dataclass(frozen=True)
 class _MemberType:
-    """A field/property type as seen from a method: the declared text plus the namespace and usings
-    of the type that DECLARES it -- an inherited member's type is read in its own file's scope."""
+    """A field/property type as seen from a method: the declared text plus the namespace, usings,
+    and declaring entry of the type that DECLARES it -- an inherited member's type is read in its
+    own declaring scope."""
     type_text: str
     namespace: str
     scope: _FileScope | None
+    declaring_entry: _TypeEntry | None = None
 
 
 def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[str, ...]) -> Iterator[GraphNode | GraphEdge]:
@@ -754,6 +756,8 @@ def _resolve_call(
         if call.receiver_type_variable:
             return None
         type_namespace, type_scope = from_namespace, scope  # where the receiver's type is read
+        caller = (entries_by_id or {}).get(from_type_id)
+        type_entry = caller
         if call.receiver_local:
             receiver_type = call.receiver_type
             if receiver_type is None:
@@ -765,13 +769,14 @@ def _resolve_call(
             if not member.type_text:  # a `dynamic` member: untyped
                 return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
             receiver_type, type_namespace, type_scope = member.type_text, member.namespace, member.scope
+            type_entry = member.declaring_entry
         else:
             receiver_type = None
         if receiver_type is not None:
-            caller = (entries_by_id or {}).get(from_type_id)
             type_name, project_types = _resolve_type(
                 receiver_type, type_scope, type_namespace, type_index,
-                enclosing_entry=caller, entries_by_id=entries_by_id,
+                enclosing_entry=type_entry, entries_by_id=entries_by_id,
+                include_self_nested=True,
             )
             if type_name == "dynamic":
                 return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
@@ -789,10 +794,10 @@ def _resolve_call(
             # `Helper.Do()` (or `R.Create()` through `using R = Acme.Repo;`) -- a static call on a
             # project type; any other capitalized receiver is an external type or a property
             # inherited from an external base: no project method is reachable without semantics.
-            caller = (entries_by_id or {}).get(from_type_id)
             _, target_types = _resolve_type(
                 call.receiver, scope, from_namespace, type_index,
                 enclosing_entry=caller, entries_by_id=entries_by_id,
+                include_self_nested=True,
             )
             return _unique_method(
                 target_types or [], candidates, type_index, call.arg_count, method_shapes,
@@ -843,7 +848,7 @@ def _bare_call_target(
     for namespace, names in scope.static_types if scope is not None else ():
         imported: set[str] = set()
         for name in names:
-            _, types = _resolve_type(name, scope, namespace, type_index, enclosing_entry=caller, entries_by_id=entries_by_id)
+            _, types = _resolve_type(name, scope, namespace, type_index, entries_by_id=entries_by_id)
             if types is not None and len(types) == 1:
                 imported.add(types[0].type_id)
         found = [
@@ -910,6 +915,7 @@ def _receiver_type_candidates(
     arity: int | None = None,
     enclosing_entry: _TypeEntry | None = None,
     entries_by_id: dict[str, _TypeEntry] | None = None,
+    include_self_nested: bool = False,
 ) -> list[_TypeEntry] | None:
     """The project types a receiver's simple type name can denote -- the C# lookup order
     approximated, level by level: the caller's own namespace, then each enclosing one nearest
@@ -924,7 +930,7 @@ def _receiver_type_candidates(
     if not matches:
         return []
     if enclosing_entry is not None and entries_by_id is not None:
-        parent_id = enclosing_entry.parent_type_id
+        parent_id = enclosing_entry.type_id if include_self_nested else enclosing_entry.parent_type_id
         while parent_id is not None:
             nested = [m for m in matches if m.parent_type_id == parent_id]
             if nested:
@@ -959,6 +965,7 @@ def _project_types_for(
     enclosing_entry: _TypeEntry | None = None,
     entries_by_id: dict[str, _TypeEntry] | None = None,
     segment_arities: list[int | None] | None = None,
+    include_self_nested: bool = False,
 ) -> list[_TypeEntry] | None:
     """The project types a normalized (alias-expanded) receiver type name denotes (None:
     ambiguous with a visible external type). A simple name goes through the lookup order of
@@ -970,6 +977,7 @@ def _project_types_for(
         return _receiver_type_candidates(
             type_name, type_index, from_namespace, scope, arity,
             enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+            include_self_nested=include_self_nested,
         )
     simple = type_name.rsplit(".", 1)[-1]
     reachable = {type_name} | {
@@ -1270,7 +1278,12 @@ def _member_types(
                 *((p.name, p.type) for p in raw_type.positional_parameters),
             ):
                 if type_text and name not in member_types:
-                    member_types[name] = _MemberType("" if type_text == "dynamic" else type_text, part.namespace, part.scope)
+                    member_types[name] = _MemberType(
+                        "" if type_text == "dynamic" else type_text,
+                        part.namespace,
+                        part.scope,
+                        declaring_entry=part,
+                    )
         queue.extend(
             base for base in _project_bases(current, type_index, entries_by_id=entries_by_id)
             if base.kind != "Interface"
@@ -1322,7 +1335,7 @@ def _normalize_type(type_text: str) -> str:
         text = stripped
     if "[" in text:
         return "System.Array"
-    return text.replace("*", "").replace(" ", "").replace("?", "")
+    return "".join(text.replace("*", "").replace("?", "").split())
 
 
 _SYSTEM_VALUE_TYPES = frozenset(v for k, v in bcl.KEYWORD_TYPES.items() if k not in ("string", "object"))
@@ -1331,6 +1344,7 @@ _SYSTEM_VALUE_TYPES = frozenset(v for k, v in bcl.KEYWORD_TYPES.items() if k not
 def _resolve_type(
     type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]],
     *, enclosing_entry: _TypeEntry | None = None, entries_by_id: dict[str, _TypeEntry] | None = None,
+    include_self_nested: bool = False,
 ) -> tuple[str, list[_TypeEntry] | None]:
     """A declared type text, read in `scope`/`namespace` -> (name, project types it denotes).
 
@@ -1365,6 +1379,7 @@ def _resolve_type(
         name, type_index, namespace, scope, arity,
         enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
         segment_arities=segment_arities,
+        include_self_nested=include_self_nested,
     )
     text = stripped_text.strip()
     if text.endswith("?") and not text.rstrip("?").rstrip().endswith("]"):
@@ -1463,11 +1478,13 @@ def _external_callee(
     scope = scope or _FileScope(bcl.IMPLICIT_USINGS, {})
     caller_scope = scope  # extensions are looked up where the CALL is written
     type_namespace = from_namespace
+    type_entry = enclosing_entry
     if call.receiver_local:
         receiver_type_text = call.receiver_type
     elif call.receiver in member_types:
         member = member_types[call.receiver]  # `_x.Y()` -> _x's declared type, in its declaring scope
         receiver_type_text, type_namespace, scope = member.type_text, member.namespace, member.scope or scope
+        type_entry = member.declaring_entry
     elif call.receiver in bcl.KEYWORD_TYPES or _maybe_type_name(call.receiver, scope):
         receiver_type_text = call.receiver  # a static call on a type name, e.g. `Console.WriteLine()`
     else:
@@ -1477,7 +1494,8 @@ def _external_callee(
     type_name_receiver = not call.receiver_local and call.receiver not in member_types
     receiver_type, project_types = _resolve_type(
         receiver_type_text, scope, type_namespace, type_index,
-        enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+        enclosing_entry=type_entry, entries_by_id=entries_by_id,
+        include_self_nested=True,
     )
     if not receiver_type or receiver_type == "dynamic":
         return None
@@ -1515,11 +1533,13 @@ def _project_or_type_variable_receiver(
     if call.receiver_type_variable or call.receiver in type_params:
         return True
     namespace = from_namespace
+    type_entry = enclosing_entry
     if call.receiver_local:
         text = call.receiver_type
     elif call.receiver in member_types:
         member = member_types[call.receiver]
         text, namespace, scope = member.type_text, member.namespace, member.scope or scope
+        type_entry = member.declaring_entry
     elif _maybe_type_name(call.receiver, scope):
         text = call.receiver
     else:
@@ -1528,7 +1548,8 @@ def _project_or_type_variable_receiver(
         return False
     name, project_types = _resolve_type(
         text, scope, namespace, type_index,
-        enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+        enclosing_entry=type_entry, entries_by_id=entries_by_id,
+        include_self_nested=True,
     )
     return name.rsplit(".", 1)[-1] in type_params or project_types is None or bool(project_types)
 

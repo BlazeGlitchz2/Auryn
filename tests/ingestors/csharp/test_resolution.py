@@ -640,7 +640,7 @@ def test_nested_base_call_resolution_uses_enclosing_type_not_top_level_same_name
         kind="Class",
         name="Base",
         namespace="Acme",
-        methods=[RawMethod(name="M", kind="ORDINARY", accessibility="public", return_type="void")],
+        methods=[RawMethod(name="M", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
     )
     outer = RawType(
         kind="Class",
@@ -695,3 +695,173 @@ def test_commented_qualified_generic_base_matches_enclosing_arity():
     derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
     generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
     assert extends == [(derived_id, generic_base_id)]
+
+
+def test_inherited_member_type_resolves_in_declaring_context():
+    lib_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="Lib",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    holder = RawType(
+        kind="Class",
+        name="Holder",
+        namespace="Lib",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Lib",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            ),
+        ],
+        fields=[RawField(name="_service", accessibility="protected", type="Service")],
+    )
+    outer_a = RawType(
+        kind="Class",
+        name="A",
+        namespace="App",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="App",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            ),
+            RawType(
+                kind="Class",
+                name="Derived",
+                namespace="App",
+                base_list=["Holder"],
+                methods=[
+                    RawMethod(
+                        name="Run",
+                        kind="ORDINARY",
+                        accessibility="public",
+                        modifiers=["public"],
+                        return_type="void",
+                        calls=[RawCall(name="Work", receiver="_service")],
+                    )
+                ],
+            ),
+        ],
+    )
+    items = _resolve([
+        RawFile(path="lib.cs", types=[lib_service, holder]),
+        RawFile(path="app.cs", using_namespaces=["Lib"], types=[outer_a]),
+    ])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    derived_run_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.derived.method.run" in n.key["id"]
+    )
+    holder_service_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.holder.class.service.method.work" in n.key["id"]
+    )
+    assert calls == [(derived_run_id, holder_service_work_id)]
+
+
+def test_using_static_target_ignores_caller_enclosing_nested_type():
+    global_tools = RawType(
+        kind="Class",
+        name="Tools",
+        namespace="",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public", "static"], return_type="void")],
+    )
+    outer_a = RawType(
+        kind="Class",
+        name="A",
+        namespace="App",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Tools",
+                namespace="App",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public", "static"], return_type="void")],
+            ),
+            RawType(
+                kind="Class",
+                name="Caller",
+                namespace="App",
+                methods=[
+                    RawMethod(
+                        name="Run",
+                        kind="ORDINARY",
+                        accessibility="public",
+                        modifiers=["public"],
+                        return_type="void",
+                        calls=[RawCall(name="Work")],
+                    )
+                ],
+            ),
+        ],
+    )
+    items = _resolve([
+        RawFile(path="tools.cs", types=[global_tools]),
+        RawFile(path="app.cs", using_statics=["Tools"], types=[outer_a]),
+    ])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    caller_run_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.caller.method.run" in n.key["id"]
+    )
+    global_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.a." not in n.key["id"] and n.properties["name"] == "Work"
+    )
+    assert calls == [(caller_run_id, global_work_id)]
+
+
+def test_receiver_lookup_finds_current_types_own_nested_type():
+    top_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="Acme",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    container = RawType(
+        kind="Class",
+        name="Container",
+        namespace="Acme",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Acme",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            ),
+        ],
+        methods=[
+            RawMethod(
+                name="Run",
+                kind="ORDINARY",
+                accessibility="public",
+                modifiers=["public"],
+                return_type="void",
+                calls=[RawCall(name="Work", receiver="svc", receiver_local=True, receiver_type="Service")],
+            )
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_service, container])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    run_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container.method.run" in n.key["id"]
+    )
+    nested_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container.class.service.method.work" in n.key["id"]
+    )
+    assert calls == [(run_id, nested_work_id)]
+
+
+def test_multiline_qualified_base_name_normalizes_whitespace():
+    base = RawType(kind="Class", name="Base", namespace="Acme")
+    derived = RawType(kind="Class", name="Derived", namespace="App", base_refs=["Acme.\n\tBase"])
+    items = _resolve([RawFile(path="a.cs", types=[base, derived])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Base")
+    assert extends == [(derived_id, base_id)]
