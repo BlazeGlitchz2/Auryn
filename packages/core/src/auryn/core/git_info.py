@@ -323,7 +323,7 @@ def _iter_commits(repo_dir: str, revspec: str) -> list[_CommitRecord]:
     if revspec != "--all":
         refuse_option_like(revspec)
     proc = subprocess.run(
-        ["git", "-C", repo_dir, "log", "--no-show-signature", "-z",
+        ["git", "-C", repo_dir, "log", "--no-show-signature", "--encoding=UTF-8", "-z",
          "--format=%H%x00%P%x00%aI%x00%cI%x00%an%x00%ae%x00%cn%x00%ce%x00%B",
          revspec],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=_clean_git_env(),

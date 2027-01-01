@@ -1668,12 +1668,15 @@ def test_a_sha1_commit_records_no_commit_kind():
     """A 40-character id is a SHA-1 commit by its length alone: nothing is read or written for it."""
     from auryn.core.parser_version import record_commit_kind
 
+    calls = []
+
     class Writer:
         def ro_query(self, *a):
-            raise AssertionError("read")
+            calls.append(a)
 
         query = ro_query
 
     record_commit_kind(Writer(), ["python://x"], "a" * 40, "commit")
+    assert calls == []  # (asserted here: record_commit_kind swallows its writer's errors)
     assert impact_mod.is_commit_sha("a" * 40, None) and not impact_mod.is_commit_sha("a" * 64, None)
     assert impact_mod.is_commit_sha("a" * 64, "commit") and not impact_mod.is_commit_sha("a" * 64, "tree")

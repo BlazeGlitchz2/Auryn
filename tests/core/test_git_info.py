@@ -1023,3 +1023,16 @@ def test_iter_commits_writes_utc_dates_as_gitpython_did(tmp_path) -> None:
     (commit,) = git_info._iter_commits(str(root), "--all")
     assert commit.authored_at == "2020-01-01T10:00:00+00:00"
     assert commit.committed_at == "2020-01-01T10:00:00+05:30"
+
+
+def test_iter_commits_reads_utf8_whatever_the_log_output_encoding(tmp_path) -> None:
+    import subprocess
+
+    root = tmp_path / "r"
+    root.mkdir()
+    git_ = ["git", "-c", "user.name=Zoë", "-c", "user.email=z@x"]
+    subprocess.run([*git_, "init", "-q"], cwd=root, check=True)
+    subprocess.run([*git_, "config", "i18n.logOutputEncoding", "ISO-8859-1"], cwd=root, check=True)
+    subprocess.run([*git_, "commit", "-q", "--allow-empty", "-m", "café"], cwd=root, check=True)
+    (commit,) = git_info._iter_commits(str(root), "--all")
+    assert (commit.author_name, commit.summary) == ("Zoë", "café")
