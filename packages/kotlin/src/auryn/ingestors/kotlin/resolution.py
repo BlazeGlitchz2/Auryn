@@ -532,6 +532,63 @@ def _emit_top_property(scope_id: str, scope_label: str, f) -> Iterator[GraphNode
 
 # -- pass 2: hierarchy, type references, calls ---------------------------------------------
 
+def _mask_noncode(text: str) -> str:
+    """Blank out quoted literals and // or /* */ comments (keeping offsets) so delimiters inside
+    them are ignored."""
+    out = list(text)
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ('"', "'"):
+            if text.startswith('"""', i):
+                out[i:i + 3] = "   "
+                i += 3
+                while i < len(text):
+                    if text.startswith('"""', i):
+                        out[i:i + 3] = "   "
+                        i += 3
+                        break
+                    out[i] = " "
+                    i += 1
+                continue
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < len(text):
+                cur = text[i]
+                out[i] = " "
+                if cur == "\\" and i + 1 < len(text):
+                    out[i + 1] = " "
+                    i += 2
+                    continue
+                i += 1
+                if cur == quote:
+                    break
+        elif text.startswith("//", i):
+            while i < len(text) and text[i] not in "\r\n":
+                out[i] = " "
+                i += 1
+        elif text.startswith("/*", i):
+            depth = 1
+            out[i] = out[i + 1] = " "
+            i += 2
+            while i < len(text) and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                else:
+                    out[i] = " "
+                    i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _generic_arity(type_text: str | None) -> int | None:
     """The type-argument count written on a type's LAST segment: `IBar<T>` -> 1, `Outer<T>.Inner`
     -> 0, `Map<K, List<V>>` -> 2. A type without generic arguments has arity 0; malformed generic
@@ -539,9 +596,10 @@ def _generic_arity(type_text: str | None) -> int | None:
     text = (type_text or "").strip().rstrip("?").strip()
     if not text or text.startswith("(") or text.endswith("]"):
         return None
+    structural = _mask_noncode(text)
     angle = 0
     last_dot = -1
-    for i, ch in enumerate(text):
+    for i, ch in enumerate(structural):
         if ch == "<":
             angle += 1
         elif ch == ">":
@@ -553,14 +611,15 @@ def _generic_arity(type_text: str | None) -> int | None:
     if angle != 0:
         return None
     last = text[last_dot + 1:]
-    if "<" not in last:
+    last_structural = structural[last_dot + 1:]
+    if "<" not in last_structural:
         return 0
-    if not last.endswith(">"):
+    if not last_structural.endswith(">"):
         return None
     depth = 0
     start = -1
-    for i in range(len(last) - 1, -1, -1):
-        ch = last[i]
+    for i in range(len(last_structural) - 1, -1, -1):
+        ch = last_structural[i]
         if ch == ">":
             depth += 1
         elif ch == "<":
@@ -570,14 +629,15 @@ def _generic_arity(type_text: str | None) -> int | None:
                 break
     if start <= 0:
         return None
-    head = last[:start]
+    head = last_structural[:start]
     if not head or "<" in head or ">" in head:
         return None
     content = last[start + 1:-1]
+    content_structural = last_structural[start + 1:-1]
     args: list[str] = []
     depth = nested = 0
     seg_start = 0
-    for i, ch in enumerate(content):
+    for i, ch in enumerate(content_structural):
         if ch == "<":
             depth += 1
         elif ch == ">":

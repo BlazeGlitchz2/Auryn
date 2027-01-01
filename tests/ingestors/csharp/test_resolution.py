@@ -77,12 +77,45 @@ def test_base_type_match_includes_generic_arity():
     plain_impl = RawType(kind="Class", name="Bar", namespace="Acme", base_list=["IBar"], base_refs=["IBar"])
     items = _resolve([RawFile(path="a.cs", types=[plain, generic, generic_impl, plain_impl])])
 
-    targets = {e.from_key["id"]: e.to_key["id"] for e in _edges(items, "IMPLEMENTS")}
+    targets = {(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "IMPLEMENTS")}
     assert targets == {
-        "csharp://demo/ns/acme.class.foo`1": "csharp://demo/ns/acme.interface.ibar`1",
-        "csharp://demo/ns/acme.class.bar": "csharp://demo/ns/acme.interface.ibar",
+        ("csharp://demo/ns/acme.class.foo`1", "csharp://demo/ns/acme.interface.ibar`1"),
+        ("csharp://demo/ns/acme.class.bar", "csharp://demo/ns/acme.interface.ibar"),
     }
     assert _edges(items, "EXTENDS") == []
+
+
+def test_base_type_resolves_enclosing_type_before_same_namespace_candidates():
+    """#1339: `A.Derived : Base` binds to nested `A.Base`, not sibling nested `Z.Base`."""
+    a_base = RawType(kind="Class", name="Base", namespace="Acme")
+    a_derived = RawType(kind="Class", name="Derived", namespace="Acme", base_list=["Base"], base_refs=["Base"])
+    outer_a = RawType(kind="Class", name="A", namespace="Acme", nested_types=[a_base, a_derived])
+    z_base = RawType(kind="Class", name="Base", namespace="Acme")
+    outer_z = RawType(kind="Class", name="Z", namespace="Acme", nested_types=[z_base])
+    items = _resolve([RawFile(path="a.cs", types=[outer_a, outer_z])])
+
+    extends = _edges(items, "EXTENDS")
+    assert len(extends) == 1
+    assert extends[0].from_key["id"] == "csharp://demo/ns/acme.class.a.class.derived"
+    assert extends[0].to_key["id"] == "csharp://demo/ns/acme.class.a.class.base"
+
+
+def test_generic_base_type_resolves_enclosing_type_preserving_arity():
+    """#1339: enclosing-chain priority still filters by written generic arity."""
+    a_base = RawType(kind="Class", name="Base", namespace="Acme", type_parameters=["T"])
+    a_derived = RawType(
+        kind="Class", name="Derived", namespace="Acme", type_parameters=["T"],
+        base_list=["Base"], base_refs=["Base<T>"],
+    )
+    outer_a = RawType(kind="Class", name="A", namespace="Acme", nested_types=[a_base, a_derived])
+    z_base = RawType(kind="Class", name="Base", namespace="Acme", type_parameters=["T"])
+    outer_z = RawType(kind="Class", name="Z", namespace="Acme", nested_types=[z_base])
+    items = _resolve([RawFile(path="a.cs", types=[outer_a, outer_z])])
+
+    extends = _edges(items, "EXTENDS")
+    assert len(extends) == 1
+    assert extends[0].from_key["id"] == "csharp://demo/ns/acme.class.a.class.derived`1"
+    assert extends[0].to_key["id"] == "csharp://demo/ns/acme.class.a.class.base`1"
 
 
 def test_interface_base_list_is_always_extends_even_when_name_says_otherwise():

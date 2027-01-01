@@ -187,7 +187,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
             if method.is_extension:
                 extensions[method.name].append((entry.namespace, shape))
 
-    controller_like = _compute_controller_like(entries, type_index)
+    controller_like = _compute_controller_like(entries, type_index, entries_by_id)
     definitive_dto_names = _definitive_dto_names(entries, controller_like)
     final_label_by_type_id = {
         entry.type_id: _final_label(entry, definitive_dto_names, dto_name_suffixes) for entry in entries
@@ -219,7 +219,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     call_edges: dict[tuple[str, str], GraphEdge] = {}
     call_lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     for entry in entries:
-        yield from _emit_extends_implements(entry, type_index, final_label_by_type_id)
+        yield from _emit_extends_implements(entry, type_index, final_label_by_type_id, entries_by_id)
         yield from _emit_type_references(entry, type_index, final_label_by_type_id)
         yield from _emit_calls(
             entry, method_index, type_index, emitted_externs, entries_by_id, method_shapes, extensions,
@@ -362,13 +362,19 @@ def _classify_base_entry(name: str, type_index: dict[str, list[_TypeEntry]]) -> 
     return "EXTENDS"
 
 
-def _compute_controller_like(entries: list[_TypeEntry], type_index: dict[str, list[_TypeEntry]]) -> set[str]:
+def _compute_controller_like(
+    entries: list[_TypeEntry], type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+) -> set[str]:
     parent_of: dict[str, str] = {}
     for entry in entries:
         if entry.kind == "Interface":
             continue
         for ref in entry.raw_type.base_refs or entry.raw_type.base_list:
-            _, matches = _resolve_type(ref, entry.scope, entry.namespace, type_index)
+            _, matches = _resolve_type(
+                ref, entry.scope, entry.namespace, type_index,
+                enclosing_entry=entry, entries_by_id=entries_by_id,
+            )
             if matches is None or len(matches) != 1 or matches[0].kind == "Interface":
                 continue
             parent_of[entry.type_id] = matches[0].type_id
@@ -633,11 +639,15 @@ def _emit_enum_member(type_id: str, member: RawEnumMember) -> Iterator[GraphNode
 
 
 def _emit_extends_implements(
-    entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], final_label_by_type_id: dict[str, str]
+    entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], final_label_by_type_id: dict[str, str],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> Iterator[GraphEdge]:
     from_label = final_label_by_type_id[entry.type_id]
     for ref in entry.raw_type.base_refs or entry.raw_type.base_list:
-        _, matches = _resolve_type(ref, entry.scope, entry.namespace, type_index)
+        _, matches = _resolve_type(
+            ref, entry.scope, entry.namespace, type_index,
+            enclosing_entry=entry, entries_by_id=entries_by_id,
+        )
         if matches is None or len(matches) != 1:
             continue  # external/BCL or ambiguous base -- no single node of ours to point to
         target = matches[0]
@@ -883,6 +893,8 @@ def _receiver_type_candidates(
     from_namespace: str,
     scope: _FileScope | None,
     arity: int | None = None,
+    enclosing_entry: _TypeEntry | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> list[_TypeEntry] | None:
     """The project types a receiver's simple type name can denote -- the C# lookup order
     approximated, level by level: the caller's own namespace, then each enclosing one nearest
@@ -896,6 +908,14 @@ def _receiver_type_candidates(
     matches = [m for m in type_index.get(name, ()) if arity is None or len(m.raw_type.type_parameters) == arity]
     if not matches:
         return []
+    if enclosing_entry is not None and entries_by_id is not None:
+        parent_id = enclosing_entry.parent_type_id
+        while parent_id is not None:
+            nested = [m for m in matches if m.parent_type_id == parent_id]
+            if nested:
+                return _distinct(nested)
+            parent = entries_by_id.get(parent_id)
+            parent_id = parent.parent_type_id if parent is not None else None
     external_namespaces = set(bcl.TYPE_NAMESPACES.get(name, ()))
     for namespace in (*_namespace_chain(from_namespace), ""):
         level = [m for m in matches if m.namespace == namespace]
@@ -921,6 +941,8 @@ def _project_types_for(
     from_namespace: str,
     scope: _FileScope | None,
     arity: int | None = None,
+    enclosing_entry: _TypeEntry | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> list[_TypeEntry] | None:
     """The project types a normalized (alias-expanded) receiver type name denotes (None:
     ambiguous with a visible external type). A simple name goes through the lookup order of
@@ -929,7 +951,10 @@ def _project_types_for(
     either as written or relative to a namespace the scope sees -- so `System.Text.StringBuilder`
     is never a project `Acme.StringBuilder`."""
     if "." not in type_name:
-        return _receiver_type_candidates(type_name, type_index, from_namespace, scope, arity)
+        return _receiver_type_candidates(
+            type_name, type_index, from_namespace, scope, arity,
+            enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+        )
     simple = type_name.rsplit(".", 1)[-1]
     reachable = {type_name} | {
         f"{ns}.{type_name}"
@@ -1169,7 +1194,8 @@ _SYSTEM_VALUE_TYPES = frozenset(v for k, v in bcl.KEYWORD_TYPES.items() if k not
 
 
 def _resolve_type(
-    type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]]
+    type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]],
+    *, enclosing_entry: _TypeEntry | None = None, entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> tuple[str, list[_TypeEntry] | None]:
     """A declared type text, read in `scope`/`namespace` -> (name, project types it denotes).
 
@@ -1193,7 +1219,10 @@ def _resolve_type(
         return "", []
     if name == "dynamic":
         return name, []
-    project_types = _project_types_for(name, type_index, namespace, scope, arity)
+    project_types = _project_types_for(
+        name, type_index, namespace, scope, arity,
+        enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+    )
     text = type_text.strip()
     if text.endswith("?") and not text.rstrip("?").rstrip().endswith("]"):
         if _is_bcl_value_type(name) or (project_types is not None and len(project_types) == 1 and _is_value_kind(project_types[0])):

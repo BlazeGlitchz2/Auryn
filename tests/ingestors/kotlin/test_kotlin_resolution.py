@@ -116,6 +116,17 @@ def test_generic_arity_rejects_malformed_generic_text():
     assert resolution._generic_arity("Outer<T>.Inner") == 0
 
 
+def test_generic_arity_ignores_delimiters_in_quoted_annotations():
+    assert resolution._generic_arity('Base<@A(")") String, Int>') == 2
+    assert resolution._generic_arity("Base<@A(',') String, Int>") == 2
+
+
+def test_generic_arity_ignores_commas_in_comments():
+    assert resolution._generic_arity("Base<String /* left, right */>") == 1
+    assert resolution._generic_arity("Base</* left, right */ String, Int>") == 2
+    assert resolution._generic_arity("Base<String // left, right\n>") == 1
+
+
 def test_depends_on_param_return_and_field_types():
     _, edges = _resolve({
         "p/Store.kt": "package p\nclass Store",
